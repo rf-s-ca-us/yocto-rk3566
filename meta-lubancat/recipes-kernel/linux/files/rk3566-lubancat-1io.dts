@@ -118,4 +118,33 @@
 		regulator-boot-on;
 		gpio = <&gpio0 RK_PD5 GPIO_ACTIVE_LOW>;
 	};
+
+	/*
+	 * 二轴视觉云台硬件 PWM 执行器(/dev/gimbal)。
+	 * 底板 PH2.0-4P 座 J35(丝印 UART1)引出 GPIO4_C5 与 GPIO4_C6,分别复用为
+	 * PWM12_M1(pan) 与 PWM13_M1(tilt);需同时禁掉共享同组引脚的 uart9。
+	 */
+	gimbal_pwm: gimbal-pwm {
+		compatible = "lubancat,gimbal-pwm";
+		pwms = <&pwm12 0 20000000 0>,
+		       <&pwm13 0 20000000 0>;
+		pwm-names = "pan", "tilt";
+		status = "okay";
+	};
+};
+
+&uart9 {
+	status = "disabled";
+};
+
+&pwm12 {
+	pinctrl-names = "active";
+	pinctrl-0 = <&pwm12m1_pins>;
+	status = "okay";
+};
+
+&pwm13 {
+	pinctrl-names = "active";
+	pinctrl-0 = <&pwm13m1_pins>;
+	status = "okay";
 };

@@ -39,6 +39,9 @@ IMAGE_INSTALL:append = " lubancat-netcfg"
 # 连 AP —— 有了驱动没有它,只是多一个 wlan0 躺在那里。
 IMAGE_INSTALL:append = " kernel-module-8821cu wpa-supplicant"
 
+# 二轴云台硬件 PWM 驱动(/dev/gimbal,绑定底板 J35 的 PWM12_M1 + PWM13_M1)。
+IMAGE_INSTALL:append = " kernel-module-gimbal-pwm"
+
 # 地址通了还得进得去:镜像里只有 sshd 没有任何凭据,root 密码为空而 sshd 不收
 # 空密码。塞开发机的公钥,重烧一次仍然进得去。
 IMAGE_INSTALL:append = " lubancat-ssh-authkeys lubancat-wifi"
