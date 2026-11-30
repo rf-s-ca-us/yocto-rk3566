@@ -189,12 +189,14 @@ SKIP_FILEDEPS:${PN} = "1"
 # libc.so.6/libstdc++.so.6 等真依赖(它们须照常解析)。
 PRIVATE_LIBS:${PN} = "lib*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].so*"
 
-# unit 装而不自启:先手动验通再议 enable——一次只引入一个变量
+# 默认开启开机自启,确保 RAUC A/B 换槽后 Hermes gateway 自动恢复。unit 内带
+# ConditionPathExists=/root/.hermes/.env 与 /etc/mihomo/config.yaml 双守卫,
+# 未放凭据时静默跳过,不产生崩溃循环。
 inherit systemd features_check
 REQUIRED_DISTRO_FEATURES = "systemd"
 SYSTEMD_PACKAGES = "${PN}"
 SYSTEMD_SERVICE:${PN} = "hermes-gateway.service"
-SYSTEMD_AUTO_ENABLE = "disable"
+SYSTEMD_AUTO_ENABLE = "enable"
 
 FILES:${PN} = "/usr/local/lib/hermes-venv /usr/local/lib/hermes-agent /usr/local/bin/hermes"
 FILES:${PN} += "${systemd_system_unitdir}/hermes-gateway.service ${nonarch_libdir}/tmpfiles.d/hermes-gateway.conf"

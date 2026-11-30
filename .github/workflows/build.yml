@@ -352,7 +352,9 @@ jobs:
               'podman-restart.service.d/10-lubancat.conf$' \
               'etc/systemd/system/default.target.wants/podman-restart.service$' \
               'vps1-reverse-ssh.service$' \
-              'etc/systemd/system/multi-user.target.wants/vps1-reverse-ssh.service$'
+              'etc/systemd/system/multi-user.target.wants/vps1-reverse-ssh.service$' \
+              'etc/systemd/system/multi-user.target.wants/mihomo.service$' \
+              'etc/systemd/system/multi-user.target.wants/hermes-gateway.service$'
             do
               tar tzf "$t" | grep -qE "$rel" || { echo "::error::rootfs 缺 $rel"; fail_ota=1; }
             done
