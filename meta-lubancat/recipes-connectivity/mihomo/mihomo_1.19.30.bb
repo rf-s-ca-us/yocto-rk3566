@@ -41,14 +41,13 @@ do_install() {
 	install -d ${D}${sysconfdir}/mihomo
 }
 
-# unit 装进镜像但不预设自启:配置没放时自启只会空转刷日志。实机验通后由
-# 使用者 systemctl enable --now mihomo——与 gateway 的"一次只引入一个变量"同则。
-# 不声明 systemd 类的话 SYSTEMD_* 是死变量,"装而不自启"只是碰巧行为而非声明保证
-# (lubancat-wifi 先例);features_check 把误配进无 systemd 镜像的构建挡在解析期
+# 默认开启开机自启,确保 RAUC A/B 换槽后代理自动恢复不断连。unit 内带
+# ConditionPathExists=/etc/mihomo/config.yaml 守卫,未放配置时静默跳过不刷报错。
+# features_check 把误配进无 systemd 镜像的构建挡在解析期。
 inherit systemd features_check
 REQUIRED_DISTRO_FEATURES = "systemd"
 SYSTEMD_PACKAGES = "${PN}"
 SYSTEMD_SERVICE:${PN} = "mihomo.service"
-SYSTEMD_AUTO_ENABLE = "disable"
+SYSTEMD_AUTO_ENABLE = "enable"
 
 FILES:${PN} = "${bindir}/mihomo ${systemd_system_unitdir}/mihomo.service ${sysconfdir}/mihomo"
