@@ -237,7 +237,7 @@ jobs:
           # 变量 ${VIRTUAL-RUNTIME_container_runtime},实际包名带后缀
           # (runc-opencontainers 之类)。上一轮写成 '^runc ' 就漏掉了,
           # 于是"缺 runtime"是模式的错,不是镜像的错。
-          pat='^(podman|conmon|catatonit|crun|runc|netavark|aardvark|slirp4netns|fuse-overlayfs|skopeo|iptables|containers|nsenter|kernel-module-8821cu|wpa-supplicant|lubancat-netcfg|lubancat-wifi|lubancat-ssh-authkeys|hermes-agent|hermes-python|lubancat-nodejs|ripgrep|mihomo|vscode-server|ffmpeg|rauc|lubancat-rauc-conf|lubancat-ota)'
+          pat='^(podman|conmon|catatonit|crun|runc|netavark|aardvark|slirp4netns|fuse-overlayfs|skopeo|iptables|containers|nsenter|kernel-module-8821cu|wpa-supplicant|lubancat-netcfg|lubancat-wifi|lubancat-ssh-authkeys|lubancat-reverse-ssh|lubancat-containers-conf|hermes-agent|hermes-python|lubancat-nodejs|ripgrep|mihomo|vscode-server|ffmpeg|rauc|lubancat-rauc-conf|lubancat-ota)'
           {
             echo "## 镜像内容自查"
             echo
@@ -260,9 +260,9 @@ jobs:
             grep -qE "^${pkg}[[:space:]]" "$m" || { echo "::error::manifest 缺 $pkg"; fail_hermes=1; }
           done
 
-          # OTA 三件(rauc 本体 / 系统配置 / 板上客户端)同理,缺一即红
+          # OTA 与跨槽自启服务必选件,缺一即红
           fail_ota=0
-          for pkg in rauc lubancat-rauc-conf lubancat-ota; do
+          for pkg in rauc lubancat-rauc-conf lubancat-ota lubancat-containers-conf lubancat-reverse-ssh; do
             grep -qE "^${pkg}[[:space:]]" "$m" || { echo "::error::manifest 缺 $pkg"; fail_ota=1; }
           done
 
@@ -348,7 +348,11 @@ jobs:
               'lubancat-persistent/seal-data-store$' \
               'lubancat-format-data.service$' \
               'lubancat-data-seal.service$' \
-              'lubancat-persistent.service$'
+              'lubancat-persistent.service$' \
+              'podman-restart.service.d/10-lubancat.conf$' \
+              'etc/systemd/system/default.target.wants/podman-restart.service$' \
+              'vps1-reverse-ssh.service$' \
+              'etc/systemd/system/multi-user.target.wants/vps1-reverse-ssh.service$'
             do
               tar tzf "$t" | grep -qE "$rel" || { echo "::error::rootfs 缺 $rel"; fail_ota=1; }
             done

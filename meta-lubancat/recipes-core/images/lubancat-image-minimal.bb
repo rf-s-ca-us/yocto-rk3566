@@ -91,8 +91,10 @@ IMAGE_INSTALL:append = " lubancat-netcfg"
 IMAGE_INSTALL:append = " kernel-module-8821cu wpa-supplicant"
 
 # 地址通了还得进得去:镜像里只有 sshd 没有任何凭据,root 密码为空而 sshd 不收
-# 空密码。塞开发机的公钥,重烧一次仍然进得去。
-IMAGE_INSTALL:append = " lubancat-ssh-authkeys lubancat-wifi"
+# 空密码。塞开发机的公钥,重烧一次仍然进得去。lubancat-reverse-ssh 仅打包通用
+# systemd unit(带 ConditionPathExists 守卫,不含任何主机/密钥),避免 OTA 换槽后
+# 反向 SSH 隧道自启丢失。
+IMAGE_INSTALL:append = " lubancat-ssh-authkeys lubancat-wifi lubancat-reverse-ssh"
 
 # A/B OTA:Linux 侧读写 u-boot env 的工具与位置配置(libubootenv 的命令在
 # -bin 子包)。u-boot 侧 env 落盘由 recipes-bsp/u-boot 的 bbappend 补丁负责,
