@@ -1,0 +1,18 @@
+[Unit]
+Description=Reverse SSH tunnel from persistent data store
+# 不挂 network-online:本板无网线时 wait-online 会拖满 2 分钟;
+# 仅需本机网络就位与 data 分区挂载,外网尚未就绪时由 Restart 自动重试。
+After=network.target var-lib-containers.mount lubancat-persistent.service mihomo.service
+Wants=var-lib-containers.mount
+ConditionPathIsMountPoint=/var/lib/containers
+# 脚本与密钥存放在独立 data 分区,不进公开镜像;未放置脚本时静默跳过。
+ConditionPathExists=/var/lib/containers/persistent/ssh/vps1-reverse-ssh.sh
+
+[Service]
+Type=simple
+ExecStart=/var/lib/containers/persistent/ssh/vps1-reverse-ssh.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
