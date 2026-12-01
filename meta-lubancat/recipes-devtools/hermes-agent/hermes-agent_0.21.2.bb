@@ -2,8 +2,13 @@ SUMMARY = "hermes-agent 原生组装(git pin + uv 交叉 venv)"
 DESCRIPTION = "把上游 install.sh 的运行时联网拼装(clone + uv sync + 自管 Node/Python)搬到构建期:\
 依赖树按 pinned uv.lock 用 uv export 交叉解析成 aarch64 需求集,断言后逐 wheel 安装进目标 venv,\
 构建期不跑一行目标机代码。上游自管件(Node 浮动 latest、astral python 下载)一概不用——\
-它们无 hash,由 lubancat-nodejs / hermes-python 以官方 SHA 钉死替代。懒依赖在板上运行时\
-经 venv 里的 pip 现装(走 mihomo 出网),落 /root/.hermes 属运行时状态,不是镜像契约。"
+它们无 hash,由 lubancat-nodejs / hermes-python 以官方 SHA 钉死替代。平台关键懒依赖\
+(微信 aiohttp、飞书 lark-oapi/qrcode)自本版起改构建期装入:以主锁导出为约束编译\
+platform-requirements.txt(全闭包钉死+hash),与主体同过断言、同装 venv——2026-11-30\
+翻槽事故实证运行时现装的包不在镜像里就等于不存在(设计稿见 docs 子仓\
+plans/2026-12-01-hermes-platform-deps-design.html)。其余懒依赖(如 tts)\
+仍于运行时经 pip 现装,属运行时状态,\
+不进镜像契约。"
 
 # LICENSE 就在 pin 树根目录(git blob 75410e73,MIT,Copyright (c) 2025 Nous
 # Research),md5 按该 blob 实算核对一致;pyproject.toml 亦声明 license = "MIT"。
@@ -16,7 +21,8 @@ SRC_URI = "gitsm://github.com/NousResearch/hermes-agent.git;protocol=https;branc
            file://wheel-assert.py \
            file://hermes-wrapper \
            file://hermes-gateway.service \
-           file://hermes-gateway-tmpfiles.conf"
+           file://hermes-gateway-tmpfiles.conf \
+           file://platform-requirements.txt"
 SRCREV = "939e45c91d751fadd94dcd1b873ac3cb44846213"
 SRC_URI[uv.sha256sum] = "745765a3b6e360ad76743599ae5c42e9278c7edf8bbff9fc76d05bf2623a04dd"
 PV = "0.21.2"
@@ -93,6 +99,34 @@ do_compile() {
 	#    py3-none-any 平台无关,本地同版本 uv 实证可交叉装入 --target。
 	HERMES_NIX_BUILD=1 ${UV} pip install --no-python-downloads --python-platform aarch64-unknown-linux-gnu --python-version 3.11 \
 		--no-deps --target ${WORKDIR}/site-pkgs ${S}
+
+	# 5) 平台关键懒依赖(微信/飞书):上游把它们做成运行时懒装,不在 uv.lock
+	#    里——2026-11-30 翻槽到没带过机的 B 槽后 aiohttp 缺失,微信适配器
+	#    加载失败约 33 小时(飞书靠懒装自愈,但堵死事件循环被看门狗杀过
+	#    一次)。platform-requirements.txt 是以主锁导出为约束编译的全闭包
+	#    (生成法见该文件头),版本即上游 lazy_deps 的钉死值(2026-11-30 网关
+	#    日志实证 lark-oapi==1.6.8 qrcode==7.4.2;aiohttp==3.14.5 为同日懒
+	#    装实证值);cryptography 不在此列——主锁闭包已有 50.0.0。断言把
+	#    pure-sdist.txt 写在需求文件同目录,故平台集单独放 platform/ 子目
+	#    录,不覆写主体那份;安装与主体同口径装进同一 site-pkgs(与主锁重
+	#    叠的包同版,覆写无副作用)。
+	mkdir -p ${WORKDIR}/platform
+	cp ${WORKDIR}/platform-requirements.txt ${WORKDIR}/platform/
+	python3 ${WORKDIR}/wheel-assert.py ${WORKDIR}/platform/platform-requirements.txt \
+		|| bbfatal "平台依赖 wheel 覆盖断言失败,见上方 MUSL-ONLY/阻断行"
+	if [ -s ${WORKDIR}/platform/pure-sdist.txt ]; then
+		grep -v -F -f ${WORKDIR}/platform/pure-sdist.txt ${WORKDIR}/platform/platform-requirements.txt > ${WORKDIR}/platform/req-wheels.txt
+	else
+		cp ${WORKDIR}/platform/platform-requirements.txt ${WORKDIR}/platform/req-wheels.txt
+	fi
+	${UV} pip install --no-python-downloads --python-platform aarch64-unknown-linux-gnu --python-version 3.11 \
+		--no-deps --only-binary :all: \
+		--target ${WORKDIR}/site-pkgs -r ${WORKDIR}/platform/req-wheels.txt
+	if [ -s ${WORKDIR}/platform/pure-sdist.txt ]; then
+		${UV} pip install --no-python-downloads --python-platform aarch64-unknown-linux-gnu --python-version 3.11 \
+			--no-deps --no-binary :all: \
+			--target ${WORKDIR}/site-pkgs -r ${WORKDIR}/platform/pure-sdist.txt
+	fi
 }
 
 do_install() {
