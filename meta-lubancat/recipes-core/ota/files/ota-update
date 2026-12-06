@@ -1,11 +1,13 @@
 #!/bin/sh
-# lubancat OTA 客户端 —— timer 触发:拉 latest.json → 比版本 → rauc install 流式写非活动槽
+# lubancat OTA 客户端 —— timer 触发:拉 latest.json → 比版本 → bundle 先落盘再 rauc install 写非活动槽
 #
 # 契约(2026-09-26-ota-phase23.md Task 3,2026-09-27 评审修订时序):
 #   curl 拉 $OTA_BASE_URL/ota/$OTA_CHANNEL/latest.json
 #   → 与 /etc/ota-version 只比 run_number 整数前缀,远端 > 本地 才装
 #     (等于 = 幂等跳过;小于 = 跳过 + 日志,防 R2 被回写旧版造成循环降级)
-#   → rauc install <url>(流式,不先落盘)
+#   → bundle 先下载到 data 分区并按 latest.json 的 sha256 校验,再 rauc install <本地文件>
+#     (板载内核无 CONFIG_BLK_DEV_NBD,流式挂载在验签前就失败——image 90 首踩、
+#     2026-12-02 装 100 时复现;本地文件安装不走 NBD)
 #   → install 成功后才同批写 env:bootcount=0 + upgrade_available=1,然后 reboot
 #   → BOOT_ORDER 不动(RAUC set_primary 在 install 时已把目标槽排到 BOOT_ORDER 首位)
 #   失败路径只写日志,env 一个变量都不碰:install 失败若留下 bootcount=0,
@@ -59,6 +61,7 @@ main() {
 
 	remote_version=$(json_str version)
 	remote_url=$(json_str url)
+	remote_sha=$(json_str sha256)
 	if [ -z "$remote_version" ] || [ -z "$remote_url" ]; then
 		log "latest.json 缺 version/url 字段或格式不符,跳过"
 		return 0
@@ -86,11 +89,34 @@ main() {
 		return 0
 	fi
 
-	log "发现新版本 $local_version -> $remote_version,流式安装 $remote_url"
-	if ! rauc install "$remote_url"; then
+	log "发现新版本 $local_version -> $remote_version"
+	# 先落盘再装:校验通过的 bundle 缓存在 data 分区,装失败下轮复用,不重复下 600MB。
+	BUNDLE_FILE="$LOG_DIR/bundle-$remote_version.raucb"
+	if [ -n "$remote_sha" ] && [ -f "$BUNDLE_FILE" ]; then
+		if ! echo "$remote_sha  $BUNDLE_FILE" | sha256sum -c - >/dev/null 2>&1; then
+			rm -f "$BUNDLE_FILE"
+		fi
+	fi
+	if [ ! -f "$BUNDLE_FILE" ]; then
+		log "先下载 bundle 到本地(不走流式)"
+		if ! curl -fSL --max-time 1200 "$remote_url" -o "$BUNDLE_FILE.tmp"; then
+			log "bundle 下载失败,env 保持原样(不写任何槽位变量)"
+			rm -f "$BUNDLE_FILE.tmp"
+			return 1
+		fi
+		if [ -n "$remote_sha" ] && ! echo "$remote_sha  $BUNDLE_FILE.tmp" | sha256sum -c - >/dev/null 2>&1; then
+			log "bundle sha256 校验不符,丢弃,env 保持原样(不写任何槽位变量)"
+			rm -f "$BUNDLE_FILE.tmp"
+			return 1
+		fi
+		mv "$BUNDLE_FILE.tmp" "$BUNDLE_FILE"
+	fi
+	log "本地安装 $BUNDLE_FILE"
+	if ! rauc install "$BUNDLE_FILE"; then
 		log "rauc install 失败,env 保持原样(不写任何槽位变量)"
 		return 1
 	fi
+	rm -f "$BUNDLE_FILE"
 
 	log "安装成功,置位升级标记(bootcount=0, upgrade_available=1)并重启"
 	fw_setenv bootcount 0 || { log "fw_setenv bootcount 失败,不重启,待下轮重试"; return 1; }
