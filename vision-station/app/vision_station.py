@@ -22,7 +22,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from events import EventEngine, event_to_json
-from postprocess import Detection, decode, letterbox
+from postprocess import Detection, decode_rknn_outputs, letterbox
 from server import FrameStore, make_server
 
 # 1x1 透明 JPEG:host 无 cv2 时 synthetic 源与编码兜底用,仅为打通链路。
@@ -130,7 +130,7 @@ class RknnDetector:
         inp = letterbox(frame_rgb)[None, :, :, :]
         outputs = self._rknn.inference(inputs=[inp])
         h, w = frame_rgb.shape[:2]
-        return decode(outputs[0], w, h, conf_thresh=self._conf)
+        return decode_rknn_outputs(outputs, w, h, conf_thresh=self._conf)
 
 
 class FakeDetector:
