@@ -61,7 +61,7 @@ OTA_BASE_URL=${OTA_BASE_URL:-https://pub-b68514853b324ecaa66d426bae01a369.r2.dev
 # ① 分发链匿名可达且 version 字段可解析。板上没装 jq(镜像无此包,ota-update
 #    的 json_str 同款 sed 截字段),不为解析引入新依赖。
 check "OTA latest.json 匿名可达且 version 可解析" \
-	"curl -fsS --max-time 15 '$OTA_BASE_URL/ota/stable/latest.json' | sed -n 's/.*\"version\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p' | grep -q ."
+	"curl -fsS --max-time 15 '$OTA_BASE_URL/ota/stable-v2/latest.json' | sed -n 's/.*\"version\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p' | grep -q ."
 
 # ② RAUC 客户端本体在位且能读槽位(status 是只读子命令)
 check "rauc 已装且能读状态" 'command -v rauc && rauc status'
@@ -74,7 +74,7 @@ if $SSH 'fw_printenv BOOT_ORDER' >/tmp/ba-bootorder 2>&1 && [ -s /tmp/ba-bootord
 	pass=$((pass + 1))
 	printf '       | %-10s: %s\n' "BOOT_ORDER" "$(cat /tmp/ba-bootorder)"
 	printf '       | %-10s: %s\n' "本地版本" "$($SSH 'cat /etc/ota-version' 2>/dev/null || true) (/etc/ota-version)"
-	printf '       | %-10s: %s\n' "远端版本" "$($SSH "curl -fsS --max-time 15 '$OTA_BASE_URL/ota/stable/latest.json'" 2>/dev/null | sed -n 's/.*\"version\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p') (latest.json)"
+	printf '       | %-10s: %s\n' "远端版本" "$($SSH "curl -fsS --max-time 15 '$OTA_BASE_URL/ota/stable-v2/latest.json'" 2>/dev/null | sed -n 's/.*\"version\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p') (latest.json)"
 else
 	printf '  FAIL %s\n' "BOOT_ORDER 非空"
 	sed 's/^/       | /' /tmp/ba-bootorder

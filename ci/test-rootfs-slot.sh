@@ -156,9 +156,9 @@ dump=$tmp/sfdisk.txt
 cat > "$dump" << EOF
 label: gpt
 unit: sectors
-/dev/mmcblk0p3 : start=1, size=$((SLOT_BYTES / 512)), type=L, name="rootfs_a"
-/dev/mmcblk0p4 : start=2, size=$((SLOT_BYTES / 512)), type=L, name="rootfs_b"
-/dev/mmcblk0p5 : start=3, size=4096, type=L, name="data"
+/dev/mmcblk0p4 : start=1, size=$((SLOT_BYTES / 512)), type=L, name="rootfs_a"
+/dev/mmcblk0p5 : start=2, size=$((SLOT_BYTES / 512)), type=L, name="rootfs_b"
+/dev/mmcblk0p6 : start=3, size=4096, type=L, name="data"
 EOF
 expect "GPT 扇区数等于真源" 0 sh "$CHECK" --sfdisk-dump "$dump"
 short=$tmp/short.txt

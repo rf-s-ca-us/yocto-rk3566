@@ -1,0 +1,103 @@
+From: meta-lubancat A/B OTA
+Subject: [PATCH] rk3568: route boot partition and resource DTB by RAUC BOOT_SLOT
+
+在 6 分区真 A/B 布局（boot_a / boot_b + rootfs_a / rootfs_b）下，U-Boot
+需要按 RAUC/ab_boot 选出的槽位加载对应 boot 分区中的内核与 resource DTB：
+
+- disk/part.c：在 part_get_info_by_name_option() 非 SPL / 非 ANDROID_AB
+  路径中，当查询 "boot" 且 env 给出 BOOT_SLOT（或 BOOT_ORDER 首字符）为
+  'A'/'B' 时，优先查找 "boot_a"/"boot_b"；若分区表无 A/B boot 槽，借助
+  既有 none_slot_try 自动回落到 "boot"，对旧单槽卡零回归。
+- arch/arm/mach-rockchip/resource_img.c：rk3568_defconfig 开启了
+  CONFIG_DRM_ROCKCHIP，board_late_init() 里的 rockchip_show_logo() 会早于
+  ab_boot 触发 resource_scan() 并缓存 entry_head。新增槽位记录
+  resource_loaded_slot，当 BOOT_SLOT/BOOT_ORDER 切槽或回滚发生变化时释放
+  旧链表并重扫目标槽 DTB，杜绝跨槽读错 DTB。
+
+Upstream-Status: Inappropriate [board-specific OTA enablement]
+
+diff --git a/arch/arm/mach-rockchip/resource_img.c b/arch/arm/mach-rockchip/resource_img.c
+index c2f0989..3cba276 100644
+--- a/arch/arm/mach-rockchip/resource_img.c
++++ b/arch/arm/mach-rockchip/resource_img.c
+@@ -94,6 +94,31 @@ struct resource_entry {
+ 
+ LIST_HEAD(entry_head);
+ 
++static char resource_loaded_slot;
++
++static char resource_active_slot(void)
++{
++	const char *order = env_get("BOOT_SLOT");
++
++	if (!order || !*order)
++		order = env_get("BOOT_ORDER");
++	if (order && *order == 'B')
++		return 'B';
++	return 'A';
++}
++
++static void resource_clear_list(void)
++{
++	struct resource_file *f;
++	struct list_head *node, *tmp;
++
++	list_for_each_safe(node, tmp, &entry_head) {
++		f = list_entry(node, struct resource_file, link);
++		list_del(node);
++		free(f);
++	}
++}
++
+ static int resource_check_header(struct resource_img_hdr *hdr)
+ {
+ 	return memcmp(RESOURCE_MAGIC, hdr->magic, RESOURCE_MAGIC_SIZE);
+@@ -358,6 +383,7 @@ static int resource_default(struct blk_desc *desc,
+ static int resource_scan(void)
+ {
+ 	struct blk_desc *desc = rockchip_get_bootdev();
++	char slot = resource_active_slot();
+ 	__maybe_unused int ret;
+ 
+ 	if (!desc) {
+@@ -365,8 +391,15 @@ static int resource_scan(void)
+ 		return -ENODEV;
+ 	}
+ 
+-	if (!list_empty(&entry_head))
+-		return 0;
++	if (!list_empty(&entry_head)) {
++		if (resource_loaded_slot == slot)
++			return 0;
++		printf("RESC: slot changed %c -> %c, rescanning\n",
++		       resource_loaded_slot ? resource_loaded_slot : '?', slot);
++		resource_clear_list();
++	}
++
++	resource_loaded_slot = slot;
+ 
+ #ifdef CONFIG_ROCKCHIP_FIT_IMAGE
+ 	ret = fit_image_init_resource(desc);
+diff --git a/disk/part.c b/disk/part.c
+index 182c037..49b22c4 100644
+--- a/disk/part.c
++++ b/disk/part.c
+@@ -714,6 +714,18 @@ static int part_get_info_by_name_option(struct blk_desc *dev_desc,
+ 	if (spl_ab_append_part_slot(dev_desc, name, name_slot))
+ 		return -1;
+ 	full_name = name_slot;
++#elif !defined(CONFIG_SPL_BUILD)
++	if (strcmp(name, "boot") == 0) {
++		const char *order = env_get("BOOT_SLOT");
++
++		if (!order || !*order)
++			order = env_get("BOOT_ORDER");
++		if (order && (*order == 'A' || *order == 'B')) {
++			snprintf(name_slot, sizeof(name_slot), "boot_%c",
++				 (*order == 'B') ? 'b' : 'a');
++			full_name = name_slot;
++		}
++	}
+ #endif
+ 
+ lookup:

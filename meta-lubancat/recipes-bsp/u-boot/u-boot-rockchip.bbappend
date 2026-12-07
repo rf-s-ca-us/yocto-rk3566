@@ -14,4 +14,5 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 # 两者次序不能对调。
 SRC_URI += "file://0001-rk3568-ota-env-mmc-bootcount.patch \
             file://0002-rk3568-ab-slot-boot.patch \
+            file://0003-rk3568-ab-boot-partition.patch \
 "

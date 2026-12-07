@@ -44,10 +44,11 @@ jobs:
           python3 ci/test-ab-boot.py
       - name: RAUC 签名密钥与镜像 keyring 自测
         run: ci/test-rauc-signing-key.sh
-      - name: 内核配置片段与 rootfs 槽位自测
+      - name: 内核配置片段与槽位自测
         run: |
           ci/test-ci-guards.sh
           ci/test-rootfs-slot.sh
+          ci/test-boot-slot.sh
       - name: 判断要不要编镜像
         id: decide
         env:
@@ -304,7 +305,7 @@ jobs:
             f=$(tar tzf "$t" | grep 'rauc/system.conf$' | head -1) || true
             if [ -n "$f" ]; then
               conf_content=$(tar xzOf "$t" "$f")
-              for line_re in 'compatible=lubancat-rk3566' 'bootloader=uboot' 'device=/dev/mmcblk0p3' 'device=/dev/mmcblk0p4' 'bootname=A' 'bootname=B'; do
+              for line_re in 'compatible=lubancat-rk3566-v2' 'bootloader=uboot' 'device=/dev/mmcblk0p2' 'device=/dev/mmcblk0p3' 'device=/dev/mmcblk0p4' 'device=/dev/mmcblk0p5' 'parent=rootfs.0' 'parent=rootfs.1' 'bootname=A' 'bootname=B'; do
                 grep -q "$line_re" <<<"$conf_content" || { echo "::error::system.conf 缺 $line_re —— 槽位映射与 wks 布局脱钩"; fail_ota=1; }
               done
               # RAUC 1.15 读的是 [system]。写成 bundle manifest 的 [update] 时
@@ -401,23 +402,23 @@ jobs:
           mapfile -t parts < <(grep ' : start=' <<<"$tab")
           fail=0
           n=${#parts[@]}
-          [ "$n" -eq 5 ] || { echo "::error::wic 分区数 $n ≠ 5 —— 布局漂移,system.conf 的 p3/p4 随之失效"; fail=1; }
-          names=('uboot' 'boot' 'rootfs_a' 'rootfs_b' 'data')
-          for i in 0 1 2 3 4; do
+          [ "$n" -eq 6 ] || { echo "::error::wic 分区数 $n ≠ 6 —— 布局漂移,system.conf 的 p2..p5 随之失效"; fail=1; }
+          names=('uboot' 'boot_a' 'boot_b' 'rootfs_a' 'rootfs_b' 'data')
+          for i in 0 1 2 3 4 5; do
             [ "$i" -lt "$n" ] || break
             if ! grep -q "name=\"${names[$i]}\"" <<<"${parts[$i]}"; then
               echo "::error::分区 $((i + 1)) 应为 ${names[$i]},实为:${parts[$i]}"
               fail=1
             fi
           done
-          # p3/p4 的 UUID 前缀 = machine conf 的 RK_ROOTDEV(_B)_UUID,与
+          # p4/p5 的 UUID 前缀 = machine conf 的 RK_ROOTDEV(_B)_UUID,与
           # root= 的 PARTUUID 前缀匹配同源(u-boot 钩子按它选槽)。
           # sfdisk dump 把 UUID 大写输出(util-linux 2.37 实测),-i 兜住两种写法
-          if [ "$n" -ge 3 ] && ! grep -qi 'uuid=614e0000' <<<"${parts[2]}"; then
-            echo "::error::p3 UUID 前缀非 614e0000 —— rootfs_a 挪号了"; fail=1
+          if [ "$n" -ge 4 ] && ! grep -qi 'uuid=614e0000' <<<"${parts[3]}"; then
+            echo "::error::p4 UUID 前缀非 614e0000 —— rootfs_a 挪号了"; fail=1
           fi
-          if [ "$n" -ge 4 ] && ! grep -qi 'uuid=61500000' <<<"${parts[3]}"; then
-            echo "::error::p4 UUID 前缀非 61500000 —— rootfs_b 挪号了"; fail=1
+          if [ "$n" -ge 5 ] && ! grep -qi 'uuid=61500000' <<<"${parts[4]}"; then
+            echo "::error::p5 UUID 前缀非 61500000 —— rootfs_b 挪号了"; fail=1
           fi
           if [ "$n" -ge 1 ] && ! grep -q 'start= *4096,' <<<"${parts[0]}"; then
             echo "::error::p1 起点非扇区 4096 —— u-boot env @0x1F8000 的空隙被挤压"; fail=1
@@ -461,6 +462,34 @@ jobs:
               exit 1
             fi
             echo "::warning::构建未走到出片,跳过 rootfs 槽位尺寸自查"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: boot 槽位尺寸自查
+        if: always()
+        env:
+          BITBAKE_CODE: ${{ steps.bitbake.outputs.code }}
+        run: |
+          d=build/tmp/deploy/images/$MACHINE
+          if [ ! -d "$d" ]; then
+            if [ "${BITBAKE_CODE}" = "0" ]; then
+              echo "::error::构建成功却找不到 boot.img,槽位尺寸自查无从做起"
+              exit 1
+            fi
+            echo "::warning::构建未走到出片,跳过 boot 槽位尺寸自查"
+            exit 0
+          fi
+          set +e
+          ci/check-boot-slot.sh --deploy "$d"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then
+            if [ "${BITBAKE_CODE}" = "0" ]; then
+              echo "::error::构建成功却找不到 boot.img,槽位尺寸自查无从做起"
+              exit 1
+            fi
+            echo "::warning::构建未走到出片,跳过 boot 槽位尺寸自查"
             exit 0
           fi
           exit "$rc"
@@ -623,7 +652,7 @@ jobs:
       # 纯文档 push 到不了这个 job(gate 的 build_image=false)。
       # push 到 main 仍发布。其它分支的 push 和 workflow_dispatch 默认不发;
       # 只有显式 publish_ota=true 才改渠道。分支构建因此只出 artifact。
-      - name: 打 rauc bundle 并推 R2 stable 渠道
+      - name: 打 rauc bundle 并推 R2 stable-v2 渠道
         if: success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event.inputs.publish_ota == 'true')
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -658,8 +687,14 @@ jobs:
             echo "::error::bitbake 成功却找不到 rootfs.ext4,bundle 无从打起"
             exit 1
           fi
+          bootimg="$d/boot.img"
+          if [ ! -f "$bootimg" ]; then
+            echo "::error::bitbake 成功却找不到 boot.img,双 boot 槽 bundle 无从打起"
+            exit 1
+          fi
           # 装不进现有 A/B 槽就不签名、不上传。ls 可能拿到软链,脚本按目标文件的表观大小比。
           "${GITHUB_WORKSPACE}/ci/check-rootfs-slot.sh" --image "$rootfs"
+          "${GITHUB_WORKSPACE}/ci/check-boot-slot.sh" --image "$bootimg"
           ep="${{ secrets.R2_ENDPOINT }}"
           bucket="${{ vars.R2_BUCKET }}"
 
@@ -699,6 +734,7 @@ jobs:
           WS=$GITHUB_WORKSPACE
           mkdir -p "$WS/build/ota-bundle/in" "$WS/build/ota-bundle/out"
           cp -L "$WS/$rootfs" "$WS/build/ota-bundle/in/rootfs.ext4"
+          cp -L "$WS/$bootimg" "$WS/build/ota-bundle/in/boot.img"
           # 钩子和它 source 的脚本必须一起进 bundle。RAUC 从 bundle 挂载点
           # 执行钩子,不会去新槽的根文件系统里找 persistent-common.sh。
           cp "$WS/meta-lubancat/recipes-core/persistent/files/rauc-slot-hook" \
@@ -708,7 +744,7 @@ jobs:
           chmod 0755 "$WS/build/ota-bundle/in/rauc-slot-hook"
           {
             echo "[update]"
-            echo "compatible=lubancat-rk3566"
+            echo "compatible=lubancat-rk3566-v2"
             echo "version=$OTA_VERSION"
             echo ""
             echo "[hooks]"
@@ -722,6 +758,9 @@ jobs:
             echo "[image.rootfs]"
             echo "filename=rootfs.ext4"
             echo "hooks=pre-install;post-install"
+            echo ""
+            echo "[image.boot]"
+            echo "filename=boot.img"
           } > "$WS/build/ota-bundle/in/manifest.raucm"
 
           # 固定密钥对:--cert 是仓内公钥,--key 是上面核对过的临时私钥。
@@ -744,19 +783,21 @@ jobs:
             exit 1
           fi
           rm -f "$info_err"
-          echo "$info" | grep -Eq "^Compatible:[[:space:]]*'lubancat-rk3566'$" \
+          echo "$info" | grep -Eq "^Compatible:[[:space:]]*'lubancat-rk3566-v2'$" \
             || { echo "::error::bundle compatible 断言失败"; echo "$info"; exit 1; }
           echo "$info" | grep -Eq "^Version:[[:space:]]*'$OTA_VERSION'$" \
             || { echo "::error::bundle version 断言失败(期望 $OTA_VERSION)"; echo "$info"; exit 1; }
           echo "$info" | grep -Eq 'Hooks:[[:space:]]+pre-install post-install' \
             || { echo "::error::bundle 缺少 pre-install/post-install 钩子,覆盖有配置的槽时会丢掉那份配置"; echo "$info"; exit 1; }
+          echo "$info" | grep -Eq 'boot\.img' \
+            || { echo "::error::bundle 缺少 [image.boot] boot.img"; echo "$info"; exit 1; }
 
           cd "$WS"
           # host 门②:latest.json 的 sha256 与 bundle 实际哈希一致(序列化
           # 往返自证,防 jq/写文件环节悄悄坏掉)
           sha=$(sha256sum build/ota-bundle/out/update.raucb | cut -d' ' -f1)
           jq -n --arg v "$OTA_VERSION" \
-                --arg u "$SSTATE_BASE_URL/ota/stable/$OTA_VERSION/update.raucb" \
+                --arg u "$SSTATE_BASE_URL/ota/stable-v2/$OTA_VERSION/update.raucb" \
                 --arg s "$sha" \
                 '{version:$v,url:$u,sha256:$s}' > build/ota-bundle/out/latest.json
           [ "$(jq -r .sha256 build/ota-bundle/out/latest.json)" = "$sha" ] \
@@ -781,7 +822,7 @@ jobs:
             if AWS_CONFIG_FILE="$s3cfg" AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3 \
                 aws --cli-connect-timeout 60 --cli-read-timeout 300 s3 cp \
                   build/ota-bundle/out/update.raucb \
-                  "s3://$bucket/ota/stable/$OTA_VERSION/update.raucb" \
+                  "s3://$bucket/ota/stable-v2/$OTA_VERSION/update.raucb" \
                   --endpoint-url "$ep" --only-show-errors; then
               upload_ok=1
               break
@@ -796,37 +837,37 @@ jobs:
           [ "$upload_ok" -eq 1 ] || { echo "::error::update.raucb 在 3 次尝试后仍未传到 R2"; exit 1; }
           # 指针最后写:S3 单对象 PUT 原子,读侧要么旧指针要么新指针
           aws s3 cp build/ota-bundle/out/latest.json \
-            "s3://$bucket/ota/stable/latest.json" \
+            "s3://$bucket/ota/stable-v2/latest.json" \
             --endpoint-url "$ep" --only-show-errors --content-type application/json
 
           # host 门③:匿名读回环 —— 板上 OTA 客户端拉 latest.json 走的就是
           # 这条无凭据 GET,发布完当场验一遍
-          got=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/stable/latest.json" | jq -r .version)
+          got=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/stable-v2/latest.json" | jq -r .version)
           [ "$got" = "$OTA_VERSION" ] \
             || { echo "::error::匿名读回环不符:latest.json version=$got,期望 $OTA_VERSION"; exit 1; }
 
           # 保留最近 3 个版本目录(run_number 数值序,含本轮);更旧的整目录
-          # 清掉。latest.json 在 ota/stable/ 顶层,不在任何版本目录里,不受影响。
+          # 清掉。latest.json 在 ota/stable-v2/ 顶层,不在任何版本目录里,不受影响。
           # 不加 --delimiter:s3 ls 高层命令不认它(run 36292748235 实测
           # ParamValidation,且错误被管道吞掉)——裸 ls 本来就吐 PRE 行。
           # 刚传完本轮版本目录,枚举必非空;空 = 枚举坏了,红,不静默。
-          versions=$(aws s3 ls "s3://$bucket/ota/stable/" --endpoint-url "$ep" \
+          versions=$(aws s3 ls "s3://$bucket/ota/stable-v2/" --endpoint-url "$ep" \
             | awk '$1 == "PRE" {print $2}' | sed 's:/$::' | grep -E '^[0-9]+-[0-9a-f]{8}$' | sort -t- -k1,1n)
           total=$(printf '%s\n' "$versions" | grep -c . || true)
-          [ "${total:-0}" -ge 1 ] || { echo "::error::ota/stable/ 版本目录枚举为空,retention 逻辑失效"; exit 1; }
+          [ "${total:-0}" -ge 1 ] || { echo "::error::ota/stable-v2/ 版本目录枚举为空,retention 逻辑失效"; exit 1; }
           if [ "$total" -gt 3 ]; then
             printf '%s\n' "$versions" | head -n $((total - 3)) | while read -r old; do
               echo "清理旧版本目录:$old"
-              aws s3 rm "s3://$bucket/ota/stable/$old/" --recursive \
+              aws s3 rm "s3://$bucket/ota/stable-v2/$old/" --recursive \
                 --endpoint-url "$ep" --only-show-errors
             done
           fi
 
           {
-            echo "## OTA stable 渠道"
+            echo "## OTA stable-v2 渠道"
             echo
             echo "- 版本:\`$OTA_VERSION\`"
-            echo "- bundle:ota/stable/$OTA_VERSION/update.raucb($(du -h build/ota-bundle/out/update.raucb | cut -f1))"
+            echo "- bundle:ota/stable-v2/$OTA_VERSION/update.raucb($(du -h build/ota-bundle/out/update.raucb | cut -f1))"
             echo "- latest.json:version/url/sha256 三字段,匿名读回环 ✓"
             echo "- 版本目录数:$total(保留最近 3 个)"
           } >> $GITHUB_STEP_SUMMARY
