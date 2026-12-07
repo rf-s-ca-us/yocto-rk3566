@@ -7,27 +7,33 @@ require recipes-core/images/core-image-minimal.bb
 #   WKS_FILE = generic-gptdisk.wks.in             GPT 分区表
 #   do_fixup_wks[depends] += virtual/bootloader   触发 u-boot 构建
 #   再生成 Rockchip 的 parameter / update.img
-# 不继承它的话:只出 rootfs.tar.gz + 内核,没有 u-boot、没有 wic,烧不了卡。
+# 不继承它的话:只出 rootfs + 内核,没有 u-boot、没有 wic,烧不了卡。
 inherit rockchip-image
 
+# 不再生成 rootfs.tar.gz(仅历史 CI 文本扫描用,单核 gzip 耗时 ~84s);
+# CI 镜像内容自查改为 debugfs 直接读取 rootfs.ext4。
+IMAGE_FSTYPES:remove = "tar.gz"
+
+# CI OTA 快轨可置 LUBANCAT_FLASH_IMAGES = "0" 跳过整盘 wic/update.img 打包;
+# 默认 "1" 保持本地与全量烧录轨行为不变。
+LUBANCAT_FLASH_IMAGES ?= "1"
+IMAGE_FSTYPES:remove = "${@'wic' if d.getVar('LUBANCAT_FLASH_IMAGES') == '0' else ''}"
+
+# 本板为 eMMC/SD(512B 扇区),无 UFS;meta-rockchip 用
+# IMAGE_POSTPROCESS_COMMAND:append = " do_image_wic_ufs;gen_rkparameter;"
+# (分号相连无空格),:remove 按空白分词匹配不到,因此以空函数覆写禁用。
+do_image_wic_ufs() {
+	:
+}
+
 # 已经烧进板子的 A/B 槽是 wks 里的 --fixed-size(6729594 KiB =
-# 6891104256 字节)。再在「内容 × 1.3」上追加 4 GiB 会让 ext4 跟着内容
-# 涨:93-c5411847 的 rootfs.ext4 就是这样比槽多出 16384 字节,rauc 拒装。
-# 不要把已经生成的镜像截短或补齐 —— 那会毁 ext4。这里改的是生成尺寸。
-#
-# IMAGE_ROOTFS_SIZE 是下限(KiB),取「槽位 − 16 MiB − systemd 的 4096」。
-# core-image-minimal 在 DISTRO_FEATURES 含 systemd 时把
-# IMAGE_ROOTFS_EXTRA_SPACE 追加 " + 4096",image.bbclass 在下限之后才加上
-# 它,所以要先扣掉,最终 ROOTFS_SIZE 才正好是槽位减 16 MiB。
-# 16 MiB 是余量,不是把槽缩小:小包先吃文件系统里大约 4 GiB 的空闲
-# (槽位本来就是按「内容 + 4 GiB」烧出来的),镜像文件保持不动。
-# 内容本身(含 1.3 倍)超过下限之后,镜像才开始涨。
-# IMAGE_ROOTFS_MAXSIZE 取槽位本身。get_rootfs_size() 在对齐后的 KiB
-# 大于它时直接 fatal,不许再编出装不进槽的 ext4。等于槽位仍然合法:
-# RAUC 只在 image > slot 时拒绝。
-# 数字从 wks 读,不在这里再写一遍。
-LUBANCAT_ROOTFS_SLOT_MARGIN_KIB = "16384"
-LUBANCAT_ROOTFS_SYSTEMD_EXTRA_KIB = "4096"
+# 6891104256 字节)。rootfs.ext4 尺寸改为「实际内容 × 1.3 + 512 MiB」自适应
+# 生成(去掉原本强行撑满 6.4 GiB 的 ~4.5 GiB 空洞),同时仍从 wks 动态读取
+# IMAGE_ROOTFS_MAXSIZE = 槽位作为硬门禁:get_rootfs_size() 对齐后大于它时
+# 直接 fatal,不许再编出装不进槽的 ext4。等于槽位仍然合法(RAUC 只在
+# image > slot 时拒绝)。持久数据/容器/Hermes 均落在独立 data 分区。
+IMAGE_OVERHEAD_FACTOR = "1.3"
+IMAGE_ROOTFS_EXTRA_SPACE = "524288"
 # 在本文件解析时展开。匿名 python 执行时 FILE 可能已经指向同目录下的
 # bbappend,不能再拿 FILE 去拼路径。
 LUBANCAT_AB_WKS := "${THISDIR}/../../wic/lubancat-ab.wks.in"
@@ -55,17 +61,9 @@ python () {
         bb.fatal("rootfs_a 与 rootfs_b 的 --fixed-size 必须相同且各有一个,实为 %s" % sizes)
 
     slot = sizes[0]
-    margin = int(d.getVar("LUBANCAT_ROOTFS_SLOT_MARGIN_KIB"))
-    systemd_extra = int(d.getVar("LUBANCAT_ROOTFS_SYSTEMD_EXTRA_KIB"))
-    image_kib = slot - margin - systemd_extra
-    if margin <= 0 or systemd_extra < 0 or image_kib <= 0:
-        bb.fatal("rootfs 槽位余量不是正数: slot=%d margin=%d systemd=%d" % (
-            slot, margin, systemd_extra))
-
     d.setVar("IMAGE_ROOTFS_MAXSIZE", str(slot))
-    d.setVar("IMAGE_ROOTFS_SIZE", str(image_kib))
-    bb.note("A/B rootfs 槽 %d KiB,镜像下限 %d KiB(余量 %d KiB,systemd 额外 %d KiB)" % (
-        slot, image_kib, margin, systemd_extra))
+    bb.note("A/B rootfs 槽上限 %d KiB(自适应生成: overhead=%s, extra=%s KiB)" % (
+        slot, d.getVar("IMAGE_OVERHEAD_FACTOR"), d.getVar("IMAGE_ROOTFS_EXTRA_SPACE")))
 }
 
 # C4 验收要 ssh 通——没有它每次改都得插卡,迭代成本翻倍

@@ -56,18 +56,21 @@ if grep -q 'PRIVATE KEY' "$CERT"; then
 else
 	printf '  ok   证书文件没有私钥\n'
 fi
-if grep -qx '\[keyring\]' "$CONF" && grep -qx 'path=/etc/rauc/keyring.pem' "$CONF"; then
-	printf '  ok   system.conf 指向 /etc/rauc/keyring.pem\n'
+if grep -qx '\[keyring\]' "$CONF" \
+	&& grep -qx 'path=/etc/rauc/keyring.pem' "$CONF" \
+	&& grep -qx 'data-directory=/var/lib/containers/ota/rauc-data' "$CONF"; then
+	printf '  ok   system.conf 指向 /etc/rauc/keyring.pem 且配好 data-directory\n'
 else
-	echo "  FAIL system.conf 缺 [keyring] 或 path"
+	echo "  FAIL system.conf 缺 [keyring]/path 或 data-directory"
 	fail=1
 fi
 if grep -q 'file://keyring.pem' "$RECIPE" \
 	&& grep -q 'rauc/keyring.pem' "$RECIPE" \
+	&& grep -q '10-lubancat-data.conf' "$RECIPE" \
 	&& grep -q '0644' "$RECIPE"; then
-	printf '  ok   recipe 安装 keyring.pem 0644\n'
+	printf '  ok   recipe 安装 keyring.pem(0644) 与 rauc.service drop-in\n'
 else
-	echo "  FAIL recipe 没有把 keyring.pem 以 0644 装进 /etc/rauc"
+	echo "  FAIL recipe 没有把 keyring.pem(0644) 与 10-lubancat-data.conf 装进镜像"
 	fail=1
 fi
 if grep -R -n -E 'BEGIN (RSA |OPENSSH |ENCRYPTED )?PRIVATE KEY' \
@@ -267,7 +270,22 @@ cp "$tmp/match.crt" "$wrong/etc/rauc/keyring.pem"
 cp "$CONF" "$wrong/etc/rauc/system.conf"
 chmod 0644 "$wrong/etc/rauc/keyring.pem"
 pack "$wrong" "$tmp/wrong.tar" etc
-expect "证书字节不一致" 1 "$CHECK" "$tmp/wrong.tar" "$CERT"
+expect "证书字节不一致(tar)" 1 "$CHECK" "$tmp/wrong.tar" "$CERT"
+
+echo "== 镜像 keyring 自查 (ext4 / debugfs 主路径)"
+pack_ext4() {
+	mke2fs -q -t ext4 -d "$1" -b 4096 "$2" 2M >/dev/null 2>&1
+}
+pack_ext4 "$good" "$tmp/good.ext4"
+expect "ext4 证书与 system.conf 都在" 0 "$CHECK" "$tmp/good.ext4" "$CERT"
+pack_ext4 "$loose" "$tmp/loose.ext4"
+expect "ext4 keyring 不是 0644" 1 "$CHECK" "$tmp/loose.ext4" "$CERT"
+pack_ext4 "$nokey" "$tmp/nokey.ext4"
+expect "ext4 缺 keyring.pem" 1 "$CHECK" "$tmp/nokey.ext4" "$CERT"
+pack_ext4 "$badconf" "$tmp/badconf.ext4"
+expect "ext4 system.conf 没有 keyring" 1 "$CHECK" "$tmp/badconf.ext4" "$CERT"
+pack_ext4 "$wrong" "$tmp/wrong.ext4"
+expect "ext4 证书字节不一致" 1 "$CHECK" "$tmp/wrong.ext4" "$CERT"
 
 echo "== workflow 接线"
 secret_n=$(grep -c 'secrets\.RAUC_SIGNING_KEY' "$WORKFLOW" || true)

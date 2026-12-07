@@ -12,7 +12,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda
 inherit features_check
 REQUIRED_DISTRO_FEATURES = "systemd"
 
-SRC_URI = "file://system.conf file://keyring.pem"
+SRC_URI = "file://system.conf file://keyring.pem file://10-lubancat-data.conf"
 
 RPROVIDES:${PN} += "virtual-rauc-conf"
 
@@ -21,6 +21,12 @@ do_install() {
 		${D}${sysconfdir}/rauc/system.conf
 	install -D -m 0644 ${WORKDIR}/keyring.pem \
 		${D}${sysconfdir}/rauc/keyring.pem
+	install -D -m 0644 ${WORKDIR}/10-lubancat-data.conf \
+		${D}${sysconfdir}/systemd/system/rauc.service.d/10-lubancat-data.conf
 }
 
-FILES:${PN} = "${sysconfdir}/rauc/system.conf ${sysconfdir}/rauc/keyring.pem"
+FILES:${PN} = "\
+	${sysconfdir}/rauc/system.conf \
+	${sysconfdir}/rauc/keyring.pem \
+	${sysconfdir}/systemd/system/rauc.service.d/10-lubancat-data.conf \
+"

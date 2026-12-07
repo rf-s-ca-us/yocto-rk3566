@@ -1,34 +1,36 @@
 #!/bin/sh
-# lubancat OTA 客户端 —— timer 触发:拉 latest.json → 比版本 → bundle 先落盘再 rauc install 写非活动槽
+# lubancat OTA 客户端 —— timer 触发:拉 latest.json → 比版本 → 双路径安装(流式差分优先,老内核自动降级本地整包)
 #
-# 契约(2026-09-26-ota-phase23.md Task 3,2026-09-27 评审修订时序):
+# 契约:
 #   curl 拉 $OTA_BASE_URL/ota/$OTA_CHANNEL/latest.json
 #   → 与 /etc/ota-version 只比 run_number 整数前缀,远端 > 本地 才装
 #     (等于 = 幂等跳过;小于 = 跳过 + 日志,防 R2 被回写旧版造成循环降级)
-#   → bundle 先下载到 data 分区并按 latest.json 的 sha256 校验,再 rauc install <本地文件>
-#     (板载内核无 CONFIG_BLK_DEV_NBD,流式挂载在验签前就失败——image 90 首踩、
-#     2026-12-02 装 100 时复现;本地文件安装不走 NBD)
+#   → 探测内核 NBD(/sys/module/nbd 或 /dev/nbd0):
+#       - 可用:先走 `rauc install <https URL>`(配合 bundle 的 adaptive=block-hash-index
+#         和 data-directory 持久化哈希缓存,仅按 HTTP Range 拉取变化块,零整包落盘);
+#         若流式失败(网络瞬断/限流等),自动降级到本地下载路径。
+#       - 不可用(老内核未刷带 CONFIG_BLK_DEV_NBD=y 的 boot.img):直接走本地下载路径,
+#         先把 bundle 下到 data 分区并校验 sha256,再 `rauc install <本地文件>`。
 #   → install 成功后才同批写 env:bootcount=0 + upgrade_available=1,然后 reboot
 #   → BOOT_ORDER 不动(RAUC set_primary 在 install 时已把目标槽排到 BOOT_ORDER 首位)
-#   失败路径只写日志,env 一个变量都不碰:install 失败若留下 bootcount=0,
-#   下次真实升级的计数起点就被污染;若留下旧值(上次中止测试残余 3),重启会
-#   立即误触发 altbootcmd。成功与置位之间的毫秒级掉电窗口是已知缺口
-#   (计划「已知缺口」),单板记录不设防。
-#   装过又自检死项、已被回退的版本记入败记档(data 分区),下轮见档即跳
-#   ——否则 latest.json 停在坏版期间,每轮重演安装→切坏槽→死项→回退→
-#   再装 的循环,无终态(2026-10-03 评审 F3/F6)。
+#   失败路径只写日志,env 一个变量都不碰。
+#   装过又自检死项、已被回退的版本记入败记档(data 分区),下轮见档即跳。
 #
-# 日志落 data 分区(/var/lib/containers/ota),跨槽位与重启原地存活。
+# 日志与 RAUC 哈希缓存落 data 分区(/var/lib/containers/ota),跨槽位与重启原地存活。
 
-LOG_DIR="/var/lib/containers/ota"
+LOG_DIR="${OTA_LOG_DIR:-/var/lib/containers/ota}"
 LOG_FILE="$LOG_DIR/update.log"
 FAILED_FILE="$LOG_DIR/failed-versions"
-VERSION_FILE="/etc/ota-version"
-LATEST_JSON="/tmp/ota-latest.json"
+RAUC_DATA_DIR="$LOG_DIR/rauc-data"
+VERSION_FILE="${OTA_VERSION_FILE:-/etc/ota-version}"
+LATEST_JSON="${OTA_LATEST_JSON:-/tmp/ota-latest.json}"
+NBD_PROBE_PATH="${OTA_NBD_PROBE_PATH:-/sys/module/nbd}"
+NBD_DEV_PATH="${OTA_NBD_DEV_PATH:-/dev/nbd0}"
 
-# 构建期由 recipe sed 注入(lubancat-ota_1.0.bb 的 OTA_BASE_URL/OTA_CHANNEL)
-OTA_BASE_URL="@OTA_BASE_URL@"
-OTA_CHANNEL="@OTA_CHANNEL@"
+# 构建期由 recipe sed 注入(lubancat-ota_1.0.bb 的 OTA_BASE_URL/OTA_CHANNEL);
+# 运行时一般不设环境变量,仅测试时可注入覆盖。
+OTA_BASE_URL="${OTA_BASE_URL:-@OTA_BASE_URL@}"
+OTA_CHANNEL="${OTA_CHANNEL:-@OTA_CHANNEL@}"
 
 log() {
 	mkdir -p "$LOG_DIR" 2>/dev/null
@@ -50,8 +52,47 @@ run_number_of() {
 	esac
 }
 
+nbd_available() {
+	[ -d "$NBD_PROBE_PATH" ] || [ -b "$NBD_DEV_PATH" ]
+}
+
+install_from_local_download() {
+	remote_version=$1
+	remote_url=$2
+	remote_sha=$3
+	bundle_file="$LOG_DIR/bundle-$remote_version.raucb"
+
+	# 先落盘再装:校验通过的 bundle 缓存在 data 分区,装失败下轮复用,不重复下整包。
+	if [ -n "$remote_sha" ] && [ -f "$bundle_file" ]; then
+		if ! echo "$remote_sha  $bundle_file" | sha256sum -c - >/dev/null 2>&1; then
+			rm -f "$bundle_file"
+		fi
+	fi
+	if [ ! -f "$bundle_file" ]; then
+		log "先下载 bundle 到本地(不走流式)"
+		if ! curl -fSL --max-time 1200 "$remote_url" -o "$bundle_file.tmp"; then
+			log "bundle 下载失败,env 保持原样(不写任何槽位变量)"
+			rm -f "$bundle_file.tmp"
+			return 1
+		fi
+		if [ -n "$remote_sha" ] && ! echo "$remote_sha  $bundle_file.tmp" | sha256sum -c - >/dev/null 2>&1; then
+			log "bundle sha256 校验不符,丢弃,env 保持原样(不写任何槽位变量)"
+			rm -f "$bundle_file.tmp"
+			return 1
+		fi
+		mv "$bundle_file.tmp" "$bundle_file"
+	fi
+	log "本地安装 $bundle_file"
+	if ! rauc install "$bundle_file"; then
+		log "rauc install 失败,env 保持原样(不写任何槽位变量)"
+		return 1
+	fi
+	rm -f "$bundle_file"
+	return 0
+}
+
 main() {
-	mkdir -p "$LOG_DIR" 2>/dev/null
+	mkdir -p "$LOG_DIR" "$RAUC_DATA_DIR" 2>/dev/null
 
 	if ! curl -fsS --max-time 30 "$OTA_BASE_URL/ota/$OTA_CHANNEL/latest.json" -o "$LATEST_JSON"; then
 		log "拉取 latest.json 失败(离线或远端未就绪),本轮跳过"
@@ -68,9 +109,7 @@ main() {
 	fi
 
 	# 负记忆:装过又自检死项、已被回退的版本不再重装(档由 ota-selfcheck 的
-	# die 落,mark-good 后按版本陈旧度清理)。代价:环境性死项(如 NTP 被网络
-	# 拦)恢复后也不重试本版,等渠道下一版——比每轮 600MB 整槽写 + 多次重启
-	# 的无终态循环便宜得多。
+	# die 落,mark-good 后按版本陈旧度清理)。
 	if grep -qxF "$remote_version" "$FAILED_FILE" 2>/dev/null; then
 		log "版本 $remote_version 在败记档(此前装过且自检死项已回退),跳过,等渠道发布更新"
 		return 0
@@ -90,33 +129,24 @@ main() {
 	fi
 
 	log "发现新版本 $local_version -> $remote_version"
-	# 先落盘再装:校验通过的 bundle 缓存在 data 分区,装失败下轮复用,不重复下 600MB。
-	BUNDLE_FILE="$LOG_DIR/bundle-$remote_version.raucb"
-	if [ -n "$remote_sha" ] && [ -f "$BUNDLE_FILE" ]; then
-		if ! echo "$remote_sha  $BUNDLE_FILE" | sha256sum -c - >/dev/null 2>&1; then
-			rm -f "$BUNDLE_FILE"
+	installed=0
+	if nbd_available; then
+		log "检测到内核 NBD 可用,尝试流式差分安装 $remote_url"
+		if rauc install "$remote_url"; then
+			installed=1
+			rm -f "$LOG_DIR/bundle-$remote_version.raucb" "$LOG_DIR/bundle-$remote_version.raucb.tmp"
+		else
+			log "流式差分安装失败,自动降级到本地整包下载安装"
 		fi
+	else
+		log "板载内核未启用 NBD,跳过流式路径,走本地整包下载安装"
 	fi
-	if [ ! -f "$BUNDLE_FILE" ]; then
-		log "先下载 bundle 到本地(不走流式)"
-		if ! curl -fSL --max-time 1200 "$remote_url" -o "$BUNDLE_FILE.tmp"; then
-			log "bundle 下载失败,env 保持原样(不写任何槽位变量)"
-			rm -f "$BUNDLE_FILE.tmp"
+
+	if [ "$installed" -ne 1 ]; then
+		if ! install_from_local_download "$remote_version" "$remote_url" "$remote_sha"; then
 			return 1
 		fi
-		if [ -n "$remote_sha" ] && ! echo "$remote_sha  $BUNDLE_FILE.tmp" | sha256sum -c - >/dev/null 2>&1; then
-			log "bundle sha256 校验不符,丢弃,env 保持原样(不写任何槽位变量)"
-			rm -f "$BUNDLE_FILE.tmp"
-			return 1
-		fi
-		mv "$BUNDLE_FILE.tmp" "$BUNDLE_FILE"
 	fi
-	log "本地安装 $BUNDLE_FILE"
-	if ! rauc install "$BUNDLE_FILE"; then
-		log "rauc install 失败,env 保持原样(不写任何槽位变量)"
-		return 1
-	fi
-	rm -f "$BUNDLE_FILE"
 
 	log "安装成功,置位升级标记(bootcount=0, upgrade_available=1)并重启"
 	fw_setenv bootcount 0 || { log "fw_setenv bootcount 失败,不重启,待下轮重试"; return 1; }

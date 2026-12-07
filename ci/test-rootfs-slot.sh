@@ -165,34 +165,36 @@ short=$tmp/short.txt
 sed 's/size=13459188/size=13459187/' "$dump" > "$short"
 expect "GPT 比真源少 1 扇区" 1 sh "$CHECK" --sfdisk-dump "$short"
 
-echo "== 生成余量"
+echo "== 生成余量与镜像瘦身"
 if grep -q '4194304' "$RECIPE"; then
 	echo "  FAIL image recipe 仍在追加 4 GiB,ext4 还会跟着内容涨出槽外"
 	fail=1
 else
 	echo "  ok   不再追加 4 GiB"
 fi
-if grep -q 'LUBANCAT_ROOTFS_SLOT_MARGIN_KIB = "16384"' "$RECIPE" \
-	&& grep -q 'LUBANCAT_ROOTFS_SYSTEMD_EXTRA_KIB = "4096"' "$RECIPE" \
-	&& grep -q 'd.setVar("IMAGE_ROOTFS_MAXSIZE", str(slot))' "$RECIPE" \
-	&& grep -q 'd.setVar("IMAGE_ROOTFS_SIZE", str(image_kib))' "$RECIPE" \
-	&& grep -q 'image_kib = slot - margin - systemd_extra' "$RECIPE" \
-	&& grep -q '../../wic/lubancat-ab.wks.in' "$RECIPE"; then
-	echo "  ok   下限 = 槽位 - 16 MiB - systemd 4096,上限 = 槽位"
+if grep -q 'd\.setVar("IMAGE_ROOTFS_SIZE"' "$RECIPE"; then
+	echo "  FAIL image recipe 仍在把 IMAGE_ROOTFS_SIZE 强行撑大到整槽"
+	fail=1
 else
-	echo "  FAIL image recipe 没有按槽位和 16 MiB 余量设置 ROOTFS_SIZE"
+	echo "  ok   已去掉 6.4 GiB 固定下限"
+fi
+if grep -q 'IMAGE_OVERHEAD_FACTOR = "1.3"' "$RECIPE" \
+	&& grep -q 'IMAGE_ROOTFS_EXTRA_SPACE = "524288"' "$RECIPE" \
+	&& grep -q 'd.setVar("IMAGE_ROOTFS_MAXSIZE", str(slot))' "$RECIPE" \
+	&& grep -q '../../wic/lubancat-ab.wks.in' "$RECIPE"; then
+	echo "  ok   自适应生成(1.3x + 512 MiB),上限 = 槽位(源自 wks)"
+else
+	echo "  FAIL image recipe 没有按自适应余量 + 槽位上限设置"
 	fail=1
 fi
-
-slot_kib=$((SLOT_BYTES / 1024))
-image_kib=$((slot_kib - MARGIN_KIB - SYSTEMD_EXTRA_KIB))
-final_kib=$((image_kib + SYSTEMD_EXTRA_KIB))
-final_bytes=$((final_kib * 1024))
-room=$((SLOT_BYTES - final_bytes))
-if [ "$final_kib" -lt "$slot_kib" ] && [ "$room" -eq $((MARGIN_KIB * 1024)) ]; then
-	printf '  ok   生成目标 %s 字节,比槽小 %s 字节\n' "$final_bytes" "$room"
+if grep -q 'IMAGE_FSTYPES:remove = "tar.gz"' "$RECIPE" \
+	&& grep -q '^do_image_wic_ufs()' "$RECIPE" \
+	&& grep -q 'LUBANCAT_FLASH_IMAGES' "$RECIPE" \
+	&& grep -q 'gen_rkparameter:prepend()' "${RECIPE}append" \
+	&& grep -q 'gen_rkupdateimg:prepend()' "${RECIPE}append"; then
+	echo "  ok   已禁用冗余 tar.gz 与 do_image_wic_ufs,并接好 OTA 快轨开关"
 else
-	printf '  FAIL 生成目标 %s,余量 %s,槽 %s\n' "$final_bytes" "$room" "$SLOT_BYTES"
+	echo "  FAIL image recipe/bbappend 缺少瘦身或 OTA 快轨开关"
 	fail=1
 fi
 
@@ -224,7 +226,7 @@ fi
 echo "== workflow 接线"
 if grep -q 'ci/check-rootfs-slot.sh --deploy' .github/workflows/build.yml \
 	&& grep -q 'ci/test-rootfs-slot.sh' .github/workflows/build.yml \
-	&& ! grep -q "type f -name '\\*.rootfs.ext4'" .github/workflows/build.yml; then
+	&& ! grep -q -- "-type f -name '\\*.rootfs.ext4'" .github/workflows/build.yml; then
 	echo "  ok   构建用 --deploy 找镜像,不再用 find -type f"
 else
 	echo "  FAIL workflow 仍会漏掉 deploy 里的 rootfs.ext4 软链"
