@@ -101,6 +101,7 @@ expect "workflow 跑 check-boot-slot.sh" 0 grep -q 'ci/check-boot-slot\.sh' "$WO
 expect "workflow 打 [image.boot]" 0 grep -q '\[image\.boot\]' "$WORKFLOW"
 expect "workflow 用 compatible=lubancat-rk3566-v2" 0 grep -q 'compatible=lubancat-rk3566-v2' "$WORKFLOW"
 expect "workflow 推 ota/stable-v2/" 0 grep -q 'ota/stable-v2/' "$WORKFLOW"
+expect "image recipe 设 IMAGE_ROOTFS_ALIGNMENT=4 (4 KiB 块级差分对齐)" 0 grep -q '^IMAGE_ROOTFS_ALIGNMENT = "4"$' "$REPO/meta-lubancat/recipes-core/images/lubancat-image-minimal.bb"
 
 [ "$fail" -eq 0 ] && echo "ok"
 exit "$fail"

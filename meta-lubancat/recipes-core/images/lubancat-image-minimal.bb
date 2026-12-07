@@ -34,6 +34,9 @@ do_image_wic_ufs() {
 # image > slot 时拒绝)。持久数据/容器/Hermes 均落在独立 data 分区。
 IMAGE_OVERHEAD_FACTOR = "1.3"
 IMAGE_ROOTFS_EXTRA_SPACE = "524288"
+# RAUC adaptive=block-hash-index 按 4 KiB 块建索引,要求 rootfs.ext4 字节数
+# 为 4096 整数倍;poky 默认 IMAGE_ROOTFS_ALIGNMENT=1 KiB 可能落在非 4 KiB 对齐尺寸。
+IMAGE_ROOTFS_ALIGNMENT = "4"
 # 在本文件解析时展开。匿名 python 执行时 FILE 可能已经指向同目录下的
 # bbappend,不能再拿 FILE 去拼路径。
 LUBANCAT_AB_WKS := "${THISDIR}/../../wic/lubancat-ab.wks.in"
