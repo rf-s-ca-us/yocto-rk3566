@@ -1,3 +1,21 @@
+# OTA 快轨(LUBANCAT_FLASH_IMAGES="0")跳过 Rockchip parameter 与 update.img 打包。
+# 用 :prepend + return 0 而不依赖 IMAGE_POSTPROCESS_COMMAND:remove,因为
+# meta-rockchip 用分号紧连拼接(" do_image_wic_ufs;gen_rkparameter;"),
+# 按空白分词的 :remove 会静默失效。
+gen_rkparameter:prepend() {
+	if [ "${LUBANCAT_FLASH_IMAGES}" = "0" ]; then
+		bbnote "LUBANCAT_FLASH_IMAGES=0 (OTA 快轨),跳过 gen_rkparameter"
+		return 0
+	fi
+}
+
+gen_rkupdateimg:prepend() {
+	if [ "${LUBANCAT_FLASH_IMAGES}" = "0" ]; then
+		bbnote "LUBANCAT_FLASH_IMAGES=0 (OTA 快轨),跳过 gen_rkupdateimg"
+		return 0
+	fi
+}
+
 # meta-rockchip 的 gen_rkparameter 只输出 `uuid: rootfs=...`,适用它默认的
 # 单槽 `rootfs` 分区。本镜像将分区改名为 rootfs_a/rootfs_b 后,
 # RKDevTool 会按分区名精确匹配 UUID;旧键匹配不上,两槽就会获得随机

@@ -73,7 +73,18 @@ bundle 先传 → latest.json 后传(S3 单对象 PUT 原子)。读侧要么看�
   `meta-lubancat/recipes-kernel/linux/files/ota.cfg` 补齐并纳入 CI「内核配置自查」
   断言。**内核项未上板实测,§C1 见分晓。**
 - 同一条流式路径还要 `CONFIG_BLK_DEV_NBD=y`(编进内核,不是模块)。RAUC 挂
-  bundle 时解析 nbd netlink,这一步之前不会 modprobe。image 90 的内核该项
-  是 not set,所以那批板子的第一次升级不能 `rauc install <url>`,要先把
-  bundle 下到本地再 `rauc install`,或者整盘重烧。新内核起来之后,后面的
-  在线升级才能流式写槽。
+  bundle 时解析 nbd netlink,这一步之前不会 modprobe。
+- **块级差分升级(`adaptive=block-hash-index`)**:
+  - CI 打包 `manifest.raucm` 的 `[image.rootfs]` 携带 `adaptive=block-hash-index`,
+    并以 `--mksquashfs-args="-b 64k"` 将 squashfs 块放大从 128 KiB 减半到 64 KiB。
+    R2 仍只存单个 `update.raucb` 与 `latest.json`,无需 chunk store 或 GC。
+  - 板端 `system.conf` 设 `data-directory=/var/lib/containers/ota/rauc-data`
+    (由 `rauc.service.d/10-lubancat-data.conf` 保证在 `/var/lib/containers` 挂载后启动),
+    跨槽位持久保存每槽 4 KiB 块哈希索引。
+  - 板端 `ota-update` 运行时探测 `/sys/module/nbd`(或 `/dev/nbd0`):
+    - **新内核(有 NBD)**:优先 `rauc install <https URL>`,RAUC 仅按 HTTP Range
+      拉取变化块(全零块 0 下载,未变块从活动槽读取并重校验 SHA-256);若流式失败
+      则自动降级到本地整包下载安装。
+    - **老内核(无 NBD,如 image 90 未刷 `boot.img`)**:自动跳过流式路径,走本地
+      `curl` + `sha256sum` 校验后 `rauc install <本地文件>`,向后兼容不断链;
+      一次性把 `main` 编好的带 NBD `boot.img` 写入 `/dev/mmcblk0p2` 后即自动启用差分流式。

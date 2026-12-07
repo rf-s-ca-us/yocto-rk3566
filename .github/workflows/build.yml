@@ -17,6 +17,10 @@ on:
         description: 成功后是否推 R2 stable 并改写 latest.json。默认否,只留 Actions artifact。
         type: boolean
         default: false
+      build_flash_image:
+        description: 是否构建可烧写整盘镜像(.wic / update.img)并上传 artifact。默认否(走 OTA 快轨)。
+        type: boolean
+        default: false
   push:
     # 这条修复分支没有 workflow_dispatch 权限,推送本身就是构建入口。
     # 渠道发布仍只认 main,见下面 bundle 步。
@@ -36,6 +40,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       build_image: ${{ steps.decide.outputs.build_image }}
+      build_mode: ${{ steps.decide.outputs.build_mode }}
     steps:
       - uses: actions/checkout@v4
       - name: 空白分区、跨槽配置与选槽脚本自测
@@ -44,11 +49,12 @@ jobs:
           python3 ci/test-ab-boot.py
       - name: RAUC 签名密钥与镜像 keyring 自测
         run: ci/test-rauc-signing-key.sh
-      - name: 内核配置片段与槽位自测
+      - name: 内核配置片段、OTA 客户端与槽位自测
         run: |
           ci/test-ci-guards.sh
           ci/test-rootfs-slot.sh
           ci/test-boot-slot.sh
+          ci/test-ota-update.sh
       - name: 判断要不要编镜像
         id: decide
         env:
@@ -57,6 +63,7 @@ jobs:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
           REPO: ${{ github.repository }}
+          BUILD_FLASH_IMAGE: ${{ github.event.inputs.build_flash_image || 'false' }}
         run: ci/classify-image-build.sh
 
   build:
@@ -71,6 +78,7 @@ jobs:
     env:
       TARGET: ${{ github.event.inputs.target || 'lubancat-image-minimal' }}
       MACHINE: rk3566-lubancat
+      BUILD_MODE: ${{ needs.gate.outputs.build_mode || 'full' }}
       # bitbake 的墙钟上限,必须显著小于 job 的 350 分钟。
       # job 被 GitHub 砍掉时后续 step 根本不会执行(if: always() 也救不回来),
       # 那一轮编的东西就全白费。所以超时必须由 shell 层的 timeout 控制,
@@ -78,21 +86,27 @@ jobs:
       BITBAKE_TIMEOUT: 260m
 
     steps:
-      - name: 腾磁盘
+      - name: 按需腾磁盘
         run: |
-          echo "### 清理前" >> $GITHUB_STEP_SUMMARY
-          df -h / | tail -1 >> $GITHUB_STEP_SUMMARY
-          # 逐条列出要删什么,不用第三方 action —— 它会拿到本 job 的
-          # 全部上下文,而这里只需要几条 rm。
-          sudo rm -rf /usr/local/lib/android || true
-          sudo rm -rf /usr/share/dotnet || true
-          sudo rm -rf /opt/ghc /usr/local/.ghcup || true
-          sudo rm -rf /usr/local/share/boost || true
-          sudo rm -rf /usr/share/swift || true
-          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
-          sudo docker image prune -af || true
-          echo "### 清理后" >> $GITHUB_STEP_SUMMARY
-          df -h / | tail -1 >> $GITHUB_STEP_SUMMARY
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "### 磁盘检查(初始可用 ${avail_gb}G, 模式 ${BUILD_MODE})" >> "$GITHUB_STEP_SUMMARY"
+          df -h / | tail -1 >> "$GITHUB_STEP_SUMMARY"
+          # 实测 ubuntu-latest runner 盘容量 145G、增量构建结束仍剩 65G。
+          # 仅在可用空间 < 65G 时才并行清理预装大目录,常规直接跳过(省 ~82s)。
+          if [ "${avail_gb:-0}" -ge 65 ]; then
+            echo "可用磁盘 ${avail_gb}G >= 65G,跳过清理"
+            exit 0
+          fi
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          sudo rm -rf /opt/ghc /usr/local/.ghcup &
+          sudo rm -rf /usr/local/share/boost &
+          sudo rm -rf /usr/share/swift &
+          sudo rm -rf /opt/hostedtoolcache/CodeQL &
+          sudo docker image prune -af >/dev/null 2>&1 &
+          wait || true
+          echo "### 清理后" >> "$GITHUB_STEP_SUMMARY"
+          df -h / | tail -1 >> "$GITHUB_STEP_SUMMARY"
 
       - name: 装 Yocto 宿主依赖
         run: |
@@ -100,7 +114,7 @@ jobs:
           sudo apt-get install -y -qq \
             chrpath cpio diffstat gawk lz4 zstd file device-tree-compiler \
             build-essential texinfo unzip wget git python3 python3-venv python3-pip \
-            rpm
+            rpm e2fsprogs
 
       - name: 放开非特权 user namespace
         # Ubuntu 24.04 默认用 AppArmor 禁掉非特权 user namespace,而 bitbake
@@ -116,6 +130,16 @@ jobs:
 
       - name: 拉第三方 layer
         run: ./setup.sh
+
+      - name: 恢复 L1 sstate 缓存 (Actions Cache)
+        # sstate-cache 实测 ~3.0G(远低于 GitHub Cache 10G 上限),本地 SSD 恢复
+        # 约 40s,替代每轮从 r2.dev 冷拉 2246 个对象(~10.5m)。L1 淘汰后自动回落 R2 L2。
+        uses: actions/cache@v4
+        with:
+          path: build/sstate-cache
+          key: sstate-${{ runner.os }}-${{ hashFiles('setup.sh') }}-${{ github.sha }}
+          restore-keys: |
+            sstate-${{ runner.os }}-${{ hashFiles('setup.sh') }}-
 
       - name: 生成构建配置
         run: |
@@ -176,6 +200,12 @@ jobs:
           # 镜像,留住工作目录只费百来 MB 磁盘(rm_work.bbclass 按 PN 匹配
           # RM_WORK_EXCLUDE)。
           echo 'RM_WORK_EXCLUDE += "rauc-native squashfs-tools-native"' >> conf/local.conf
+          # OTA 快轨:不产整盘 wic / update.img,仅产 rootfs.ext4 供差分 RAUC bundle
+          # 打包。LUBANCAT_FLASH_IMAGES 仅影响镜像打包 task,不改变任何上游包的
+          # sstate hash,两轨 100% 共享 sstate-cache。
+          if [ "${BUILD_MODE}" = "ota" ]; then
+            echo 'LUBANCAT_FLASH_IMAGES = "0"' >> conf/local.conf
+          fi
           # Wi-Fi 凭据只从 secret 来,不进仓。默认不设:**这个仓是公开的,
           # 公开仓的 Actions artifact 谁都能下载**,把口令编进镜像等于连同
           # 镜像一起公开发布。真要烧进镜像,先把仓转私有,再配这两个 secret。
@@ -202,7 +232,16 @@ jobs:
           # 注意此处 cwd 已被 oe-init-build-env 切进 build/,
           # 所以写 bitbake.log 而不是 build/bitbake.log —— 后续步骤
           # 的 cwd 是仓根,它们读的才是 build/bitbake.log。
-          timeout "$BITBAKE_TIMEOUT" bitbake "$TARGET" 2>&1 | tee bitbake.log
+          # 主构建同时带上 rauc-native 与 squashfs-tools-native:
+          #   1) 单次 bitbake 启动,省去 bundle 步二次 parse;
+          #   2) 两个 native 在「推 sstate 到 R2」之前落盘,从此进入 R2 与 L1 缓存,
+          #      不再每轮 0% match 重编。
+          bb_targets="$TARGET"
+          if [ "$TARGET" = "lubancat-image-minimal" ]; then
+            bb_targets="$TARGET rauc-native squashfs-tools-native"
+          fi
+          # shellcheck disable=SC2086
+          timeout "$BITBAKE_TIMEOUT" bitbake $bb_targets 2>&1 | tee bitbake.log
           code=${PIPESTATUS[0]}
           set -e
           echo "code=$code" >> $GITHUB_OUTPUT
@@ -267,106 +306,21 @@ jobs:
             grep -qE "^${pkg}[[:space:]]" "$m" || { echo "::error::manifest 缺 $pkg"; fail_ota=1; }
           done
 
-          # 包在不在,和"运行时要的那几个文件在不在",是两件事。
-          # podman 没有 /etc/containers/policy.json 会在 pull 时直接失败
-          # (unable to load signature policy),而这在构建期完全看不出来。
-          # rootfs.tar.gz 就在 deploy 里,列出来看是唯一确定的答案。
-          t=$(ls -1 "$d"/*.rootfs.tar.gz 2>/dev/null | head -1) || true
-          if [ -n "${t:-}" ]; then
-            {
-              echo
-              echo "### 运行时关键文件"
-              echo '```'
-              # grep 放管道末尾才拿得到它的退出码 —— 后面再接 sort 的话
-              # 管道状态就是 sort 的 0,"一个都没有"这条永远不会打印
-              tar tzf "$t" | sort \
-                | grep -E '(etc/containers/|usr/share/containers/|etc/systemd/system/|lib/systemd/system/podman|bin/(podman|runc|crun|conmon|netavark|aardvark-dns|slirp4netns|catatonit|systemd|systemd-timesyncd)$)' \
-                || echo "(一个都没有)"
-              echo '```'
-            } | tee -a $GITHUB_STEP_SUMMARY
-          else
-            echo "::warning::没有 rootfs.tar.gz,跳过文件级检查"
-          fi
-
-          # OTA 文件级断言:包在 ≠ 文件在,system.conf 的槽位设备号更要看内容
-          # (device=p3/p4 是硬编码,错号 = bundle 写进错误分区——分区号与实建
-          # wic 的对账在下面的「wic 分区表自查」步)。tar 成员前缀
-          # (./ 或裸)不猜,统一子串匹配;symlink 无内容可倒(tar xzO 对 symlink
-          # 输出 0 字节),mask 断言走 tzvf 的箭头字段。
-          if [ -n "${t:-}" ]; then
-            {
-              echo
-              echo "### OTA 关键文件"
-              echo '```'
-              tar tzf "$t" | sort | grep -E '(rauc/system.conf$|rauc/keyring.pem$|ota-version$|lubancat-ota/ota-(update|selfcheck)$|lubancat-ota(-selfcheck)?\.(service|timer)$)' || echo "(OTA 文件一个都没有)"
-              tar tzvf "$t" | grep 'rauc-mark-good.service -> /dev/null' || echo "(rauc-mark-good 未被 mask)"
-              echo '```'
-            } | tee -a $GITHUB_STEP_SUMMARY
-            f=$(tar tzf "$t" | grep 'rauc/system.conf$' | head -1) || true
-            if [ -n "$f" ]; then
-              conf_content=$(tar xzOf "$t" "$f")
-              for line_re in 'compatible=lubancat-rk3566-v2' 'bootloader=uboot' 'device=/dev/mmcblk0p2' 'device=/dev/mmcblk0p3' 'device=/dev/mmcblk0p4' 'device=/dev/mmcblk0p5' 'parent=rootfs.0' 'parent=rootfs.1' 'bootname=A' 'bootname=B'; do
-                grep -q "$line_re" <<<"$conf_content" || { echo "::error::system.conf 缺 $line_re —— 槽位映射与 wks 布局脱钩"; fail_ota=1; }
-              done
-              # RAUC 1.15 读的是 [system]。写成 bundle manifest 的 [update] 时
-              # 服务直接起不来(Key file does not have group 'system')。
-              grep -qx '\[system\]' <<<"$conf_content" \
-                || { echo "::error::system.conf 没有单独一行 [system] —— RAUC 1.15 不认别的组名"; fail_ota=1; }
-              if grep -qx '\[update\]' <<<"$conf_content"; then
-                echo "::error::system.conf 含 [update] 组 —— 那是 bundle manifest 的组名"
-                fail_ota=1
-              fi
-            else
-              echo "::error::rootfs 里没有 rauc/system.conf"
-              fail_ota=1
-            fi
+          # 文件级断言:走 debugfs 直查 rootfs.ext4,不再生成/解压 rootfs.tar.gz(省 ~5m)。
+          ext4=$(find "$d" -maxdepth 1 -name '*.rootfs.ext4' -xtype f | head -1) || true
+          if [ -n "${ext4:-}" ]; then
             # keyring 文件、0644、字节与 system.conf 的 [keyring] 路径。
-            # RAUC 1.15 缺这一段会在 Checking bundle 20% 报
-            # "No keyring file or directory provided"。
-            ci/check-image-rauc-keyring.sh "$t" meta-lubancat/recipes-core/ota/files/keyring.pem \
+            ci/check-image-rauc-keyring.sh "$ext4" meta-lubancat/recipes-core/ota/files/keyring.pem \
               || fail_ota=1
-            # /etc/ota-version 内容断言:文件在 ≠ 注入链没断。注入链 local.conf
-            # 的 OTA_VERSION → recipe do_install → /etc/ota-version,断在中间
-            # 一环时板上客户端拿空/旧版本号比对,永远判「远端更新」→ 无限重装
-            # (2026-10-03 评审 F2)。三处同源在此闭环:本断言 + bundle 的
-            # manifest version + latest.json(bundle 步各自断)。
-            f=$(tar tzf "$t" | grep 'ota-version$' | head -1) || true
-            if [ -n "$f" ]; then
-              [ -n "${OTA_VERSION:-}" ] || { echo "::error::OTA_VERSION 环境变量为空,注入链自查无从做起"; fail_ota=1; }
-              v=$(tar xzOf "$t" "$f")
-              if [ "$v" != "${OTA_VERSION:-}" ]; then
-                echo "::error::/etc/ota-version 内容「$v」≠ 注入的 OTA_VERSION「${OTA_VERSION:-}」——版本注入链断裂"
-                fail_ota=1
-              fi
-            else
-              echo "::error::rootfs 里没有 /etc/ota-version —— 版本比对无从做起"
+            # system.conf 槽位与 data-directory、/etc/ota-version、mask、持久化与自启单元、fstab。
+            ci/check-image-rootfs.sh "$ext4" \
+              || fail_ota=1
+          else
+            if [ "${{ steps.bitbake.outputs.code }}" = "0" ]; then
+              echo "::error::构建成功却找不到 *.rootfs.ext4,文件级自查无从做起"
               fail_ota=1
-            fi
-            for rel in \
-              'lubancat-persistent/format-data-if-empty$' \
-              'lubancat-persistent/mount-persistent$' \
-              'lubancat-persistent/rauc-slot-hook$' \
-              'lubancat-persistent/seal-data-store$' \
-              'lubancat-format-data.service$' \
-              'lubancat-data-seal.service$' \
-              'lubancat-persistent.service$' \
-              'podman-restart.service.d/10-lubancat.conf$' \
-              'etc/systemd/system/default.target.wants/podman-restart.service$' \
-              'vps1-reverse-ssh.service$' \
-              'etc/systemd/system/multi-user.target.wants/vps1-reverse-ssh.service$' \
-              'etc/systemd/system/multi-user.target.wants/mihomo.service$' \
-              'etc/systemd/system/multi-user.target.wants/hermes-gateway.service$'
-            do
-              tar tzf "$t" | grep -qE "$rel" || { echo "::error::rootfs 缺 $rel"; fail_ota=1; }
-            done
-            f=$(tar tzf "$t" | grep 'etc/fstab$' | head -1) || true
-            if [ -n "$f" ]; then
-              fstab_content=$(tar xzOf "$t" "$f")
-              grep -q 'x-systemd.wants=lubancat-format-data.service' <<<"$fstab_content" \
-                || { echo "::error::fstab 的 data 行没有等格式化服务 —— 空白分区会在 mke2fs 之前被挂"; fail_ota=1; }
             else
-              echo "::error::rootfs 里没有 /etc/fstab"
-              fail_ota=1
+              echo "::warning::没有 *.rootfs.ext4,跳过文件级检查"
             fi
           fi
           # 退出码覆盖 hermes + OTA 两个硬门;上面的容器组仍是 warning,行为不变
@@ -381,8 +335,9 @@ jobs:
       # (2026-10-03 评审 F1)。所以直接对最终产物 wic 的 GPT 断言:五段俱全、
       # 逐段名字与 UUID 对号(实测布局 = 2026-09-12-ota-ab.md:178 的 sfdisk;
       # p1 起点顺带钉 4096——u-boot env @0x1F8000 落在它之前的空隙里)。
+      # OTA 快轨不产 .wic,仅 full 轨执行本门禁。
       - name: wic 分区表自查
-        if: always()
+        if: always() && env.BUILD_MODE == 'full'
         run: |
           d=build/tmp/deploy/images/$MACHINE
           w=$(ls -1 "$d"/*.rootfs-*.wic 2>/dev/null | head -1) || true
@@ -580,7 +535,7 @@ jobs:
           fi
 
       - name: 上传可烧写镜像
-        if: always()
+        if: always() && env.BUILD_MODE == 'full'
         run: |
           d=build/tmp/deploy/images/$MACHINE
           [ -d "$d" ] || { echo "::warning::没有镜像目录,构建没走到出片"; exit 0; }
@@ -590,18 +545,30 @@ jobs:
           ls -la "$d"
 
           mkdir -p out
+          # 优先硬链(同一文件系统零拷贝,省掉拷贝 15G wic + update.img 的 ~2m),失败再回退 cp -L。
+          stage_file() {
+            src=$1
+            base=$(basename "$src")
+            real=$(readlink -f "$src")
+            ln -f "$real" "out/$base" 2>/dev/null || cp -L "$src" "out/$base"
+          }
           # 放宽匹配:不同 IMAGE_FSTYPES 产出的扩展名差别很大。
           # -type f 排掉软链(deploy 目录里大量同名软链指向带时间戳的实体)。
-          find "$d" -maxdepth 1 -type f \( \
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            stage_file "$f"
+          done < <(find "$d" -maxdepth 1 -type f \( \
               -name '*.wic*' -o -name '*.img' -o -name '*.bin' \
               -o -name '*.itb' -o -name '*.dtb' -o -name 'Image*' \
               -o -name '*.parameter' -o -name 'parameter' \
               -o -name 'loader.bin-*' -o -name 'idblock.img-*' \
               -o -name 'trust.img-*' \) \
-            -not -name '*.rootfs.ext4' -not -name '*.ufs.wic' \
-            -exec cp -L {} out/ \; 2>/dev/null || true
+            -not -name '*.rootfs.ext4' -not -name '*.ufs.wic' 2>/dev/null || true)
           # 已装包清单一起带上:才能离线核对镜像里到底有什么
-          cp -L "$d"/*.rootfs.manifest out/ 2>/dev/null || true
+          for m in "$d"/*.rootfs.manifest; do
+            [ -e "$m" ] || continue
+            stage_file "$m"
+          done
 
           echo "=== 捞出来的 ==="
           ls -lh out/ || true
@@ -616,12 +583,15 @@ jobs:
           } >> $GITHUB_STEP_SUMMARY
 
       - name: 记录可烧写镜像校验和
-        if: always()
+        if: always() && env.BUILD_MODE == 'full'
         run: |
           if [ -d out ] && find out -type f -print -quit | grep -q .; then
             (
               cd out
-              find . -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -d '\n' sha256sum
+              find . -type f ! -name SHA256SUMS -printf '%P\n' \
+                | sort \
+                | xargs -d '\n' -n 1 -P 4 sha256sum \
+                | LC_ALL=C sort -k2
             ) | tee out/SHA256SUMS
             {
               echo "### SHA256"
@@ -634,7 +604,7 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && env.BUILD_MODE == 'full'
         with:
           name: lubancat-image
           path: out/
@@ -708,33 +678,32 @@ jobs:
           "${GITHUB_WORKSPACE}/ci/prepare-rauc-signing-key.sh" "$cert" "$sign_key"
           unset RAUC_SIGNING_KEY
 
-          # rauc 打 bundle 要调外部 mksquashfs(bundle.c create_bundle),
-          # squashfs-tools-native 已由 rauc-native 的 bbappend 提为 DEPENDS
-          # (meta-rauc 只放 RRECOMMENDS,不进 recipe-sysroot-native);
-          # rm_work 对这两个 native 的豁免在「生成构建配置」步写进 local.conf。
+          # rauc-native 与 squashfs-tools-native 已在主构建步一同编完;
+          # 仅在自定义 TARGET 未覆盖它们时回退补编一次。
           export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
           . layers/poky/oe-init-build-env build >/dev/null
-          timeout 20m bitbake rauc-native squashfs-tools-native
-
-          # 不走 oe-run-native:rauc 本体不在 recipe-sysroot-native(那里只有
-          # DEPENDS 阶过去的依赖,mksquashfs 在这里),而在 rauc-native 自己的
-          # populate_sysroot 产物里。它报错提示的
-          # "bitbake rauc-native -caddto_recipe_sysroot" 补救已不可用——
-          # addto_recipe_sysroot 机制上游已整体移除(scarthgap 全树实测无此
-          # task,run 36286735469 之鉴)。native 的产物树按绝对 sysroot 路径
-          # 嵌套(native.bbclass:97 sstate-inputdirs 带 ${STAGING_DIR_NATIVE}),
-          # 具体层级不再猜——在保活的 WORKDIR 里直接找(rm_work 豁免保证存活)。
           rwork=$(bitbake-getvar -r rauc-native --value WORKDIR)
           rsys=$(bitbake-getvar -r rauc-native --value RECIPE_SYSROOT_NATIVE)
-          rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1)
-          [ -x "$rauc_path" ] || { echo "::error::rauc-native WORKDIR 里找不到 rauc,rm_work 豁免失效?"; exit 1; }
+          rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1) || true
+          if [ ! -x "${rauc_path:-}" ] || [ ! -x "$rsys/usr/bin/mksquashfs" ]; then
+            timeout 20m bitbake rauc-native squashfs-tools-native
+            rwork=$(bitbake-getvar -r rauc-native --value WORKDIR)
+            rsys=$(bitbake-getvar -r rauc-native --value RECIPE_SYSROOT_NATIVE)
+            rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1) || true
+          fi
+          [ -x "${rauc_path:-}" ] || { echo "::error::rauc-native WORKDIR 里找不到 rauc,rm_work 豁免失效?"; exit 1; }
           export PATH="$(dirname "$rauc_path"):$rsys/usr/bin:$PATH"
           export LD_LIBRARY_PATH="$rsys/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
           WS=$GITHUB_WORKSPACE
           mkdir -p "$WS/build/ota-bundle/in" "$WS/build/ota-bundle/out"
-          cp -L "$WS/$rootfs" "$WS/build/ota-bundle/in/rootfs.ext4"
-          cp -L "$WS/$bootimg" "$WS/build/ota-bundle/in/boot.img"
+          # 优先硬链避免复制数 GB rootfs.ext4
+          rootfs_real=$(readlink -f "$WS/$rootfs")
+          ln -f "$rootfs_real" "$WS/build/ota-bundle/in/rootfs.ext4" 2>/dev/null \
+            || cp -L "$WS/$rootfs" "$WS/build/ota-bundle/in/rootfs.ext4"
+          boot_real=$(readlink -f "$WS/$bootimg")
+          ln -f "$boot_real" "$WS/build/ota-bundle/in/boot.img" 2>/dev/null \
+            || cp -L "$WS/$bootimg" "$WS/build/ota-bundle/in/boot.img"
           # 钩子和它 source 的脚本必须一起进 bundle。RAUC 从 bundle 挂载点
           # 执行钩子,不会去新槽的根文件系统里找 persistent-common.sh。
           cp "$WS/meta-lubancat/recipes-core/persistent/files/rauc-slot-hook" \
@@ -758,6 +727,9 @@ jobs:
             echo "[image.rootfs]"
             echo "filename=rootfs.ext4"
             echo "hooks=pre-install;post-install"
+            # RAUC 原生 4 KiB 块级差分:bundle 内附带 rootfs.ext4.block-hash-index,
+            # 板端有 NBD 时仅通过 HTTP Range 拉取变化块,老内核仍兼容整包本地安装。
+            echo "adaptive=block-hash-index"
             echo ""
             echo "[image.boot]"
             echo "filename=boot.img"
@@ -765,10 +737,13 @@ jobs:
 
           # 固定密钥对:--cert 是仓内公钥,--key 是上面核对过的临时私钥。
           # 签完立刻删私钥。板上用同一份证书验签(system.conf [keyring])。
+          # -b 64k 将单 4 KiB 变更触发的 squashfs 块放大从 128k 减半到 64k。
           rauc \
             --cert "$cert" \
             --key "$sign_key" \
-            bundle "$WS/build/ota-bundle/in" "$WS/build/ota-bundle/out/update.raucb"
+            bundle \
+            --mksquashfs-args="-b 64k" \
+            "$WS/build/ota-bundle/in" "$WS/build/ota-bundle/out/update.raucb"
           rm -f "$sign_key"
 
           # host 门①:用仓内证书验签,再断言 bundle 内容。info 默认 readable
@@ -791,6 +766,8 @@ jobs:
             || { echo "::error::bundle 缺少 pre-install/post-install 钩子,覆盖有配置的槽时会丢掉那份配置"; echo "$info"; exit 1; }
           echo "$info" | grep -Eq 'boot\.img' \
             || { echo "::error::bundle 缺少 [image.boot] boot.img"; echo "$info"; exit 1; }
+          echo "$info" | grep -Eq 'Adaptive:[[:space:]]+block-hash-index' \
+            || { echo "::error::bundle 缺少 adaptive=block-hash-index,差分升级未生效"; echo "$info"; exit 1; }
 
           cd "$WS"
           # host 门②:latest.json 的 sha256 与 bundle 实际哈希一致(序列化
@@ -872,6 +849,18 @@ jobs:
             echo "- 版本目录数:$total(保留最近 3 个)"
           } >> $GITHUB_STEP_SUMMARY
 
+      - name: 裁剪超限的 L1 sstate 缓存
+        # 防止 Actions Cache 长期累加逼近 10 GiB 限额;R2 仍保留完整 L2 缓存。
+        if: success()
+        run: |
+          if [ -d build/sstate-cache ]; then
+            size_mb=$(du -sm build/sstate-cache | awk '{print $1}')
+            if [ "${size_mb:-0}" -gt 6144 ]; then
+              echo "build/sstate-cache 达到 ${size_mb} MiB (>6144 MiB),清理 14 天前旧对象"
+              find build/sstate-cache -type f -mtime +14 -delete 2>/dev/null || true
+            fi
+          fi
+
       - name: 汇总
         if: always()
         run: |
@@ -880,7 +869,7 @@ jobs:
           {
             echo "## 本轮结果"
             echo
-            echo "- 目标:\`$TARGET\`  MACHINE:\`$MACHINE\`"
+            echo "- 目标:\`$TARGET\`  MACHINE:\`$MACHINE\`  模式:\`$BUILD_MODE\`"
             echo "- 结果:${{ steps.bitbake.outputs.outcome }}(exit ${{ steps.bitbake.outputs.code }})"
             echo
             echo "## 占用"

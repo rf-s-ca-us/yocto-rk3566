@@ -83,6 +83,7 @@ expect "GPT boot_a/boot_b 少 1 扇区" 1 sh "$CHECK" --sfdisk-dump "$tmp/short.
 echo "== system.conf / ota recipe / U-Boot 补丁 / workflow 接线"
 for pat in \
 	'^compatible=lubancat-rk3566-v2$' \
+	'^data-directory=/var/lib/containers/ota/rauc-data$' \
 	'^device=/dev/mmcblk0p2$' \
 	'^device=/dev/mmcblk0p3$' \
 	'^device=/dev/mmcblk0p4$' \
