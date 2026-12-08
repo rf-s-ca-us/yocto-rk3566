@@ -475,10 +475,25 @@ jobs:
           }
 
           fail=0
-          # GPIO0_A6 在本板是 GMAC1_RSTn。这个稳压器只要还留着 gpio,
-          # 它就会把引脚以 gpio + pinmux 两种身份占死,gmac1 拿 -EBUSY,没有网口。
-          if node vcc5v0-host-regulator | grep -qE '^\s+(gpio|pinctrl-0) = '; then
-            echo "::error::vcc5v0-host-regulator 还占着 gpio/pinctrl —— 网口会重新消失"
+          # GPIO0_A6 在本板是 GMAC1_RSTn;vcc5v0-host-regulator 必须删掉 EVB2 的
+          # pinctrl-0(vcc5v0_host_en = GPIO0_A6),并改为 GPIO3_A1(0x01 ACTIVE_HIGH)
+          # 驱动底板 U21 MT9700(J20A/J20B 双层 USB 2.0 5V VBUS)。
+          if node vcc5v0-host-regulator | grep -qE '^\s+pinctrl-0 = '; then
+            echo "::error::vcc5v0-host-regulator 还占着 pinctrl-0(GPIO0_A6) —— 网口会重新消失"
+            fail=1
+          fi
+          if ! node vcc5v0-host-regulator | grep -qE 'gpio = <0x[0-9a-f]+ 0x0?1 0x0?0>'; then
+            echo "::error::vcc5v0-host-regulator 的 gpio 不是 <gpio3 RK_PA1 ACTIVE_HIGH>"
+            fail=1
+          fi
+          # EVB2 的 rk809-sound 占用 GPIO3_A1 作 hp-det,必须解除否则与 USB20_HOST_PWR_EN 冲突。
+          if node rk809-sound | grep -qE '^\s+(hp-det-gpio|pinctrl-0) = '; then
+            echo "::error::rk809-sound 还占着 hp-det-gpio/pinctrl-0(GPIO3_A1) —— USB 2.0 5V 供电会冲突"
+            fail=1
+          fi
+          # 0x13 = 19 = RK_PC3(GPIO4_C3),0x00 = GPIO_ACTIVE_HIGH(U23 USB 3.0+2.0 5V VBUS)。
+          if ! node vcc5v0-usb30-host-regulator | grep -qE 'gpio = <0x[0-9a-f]+ 0x13 0x0?0>'; then
+            echo "::error::vcc5v0-usb30-host-regulator 的 gpio 不是 <gpio4 RK_PC3 ACTIVE_HIGH>"
             fail=1
           fi
           # 0x1d = 29 = GPIO0_D5,0x1 = GPIO_ACTIVE_LOW。少一样无线就不上电。
@@ -490,6 +505,8 @@ jobs:
             echo "### dtb 自查"
             echo '```'
             node vcc5v0-host-regulator
+            node vcc5v0-usb30-host-regulator
+            node rk809-sound
             node vcc3v3-wlan-regulator
             echo '```'
           } | tee -a $GITHUB_STEP_SUMMARY
