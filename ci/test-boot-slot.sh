@@ -97,6 +97,8 @@ done
 expect "lubancat-ota 渠道为 stable-v2" 0 grep -q '^OTA_CHANNEL ??= "stable-v2"$' "$OTA_BB"
 expect "0003 补丁含 resource_loaded_slot 重扫" 0 grep -q 'resource_loaded_slot' "$PATCH"
 expect "0003 补丁含 boot_%c 路由" 0 grep -q 'boot_%c' "$PATCH"
+expect "0003 补丁在空 env 时默认查 boot_a (board_init 早于 env_switch)" 0 grep -q "(order && \*order == 'B') ? 'b' : 'a'" "$PATCH"
+expect "0003 补丁在 IMG_RK_DTB 切槽时释放 MEM_FDT 并重载目标槽 DTB" 0 grep -q 'rockchip_resource_slot_changed' "$PATCH"
 expect "workflow 跑 check-boot-slot.sh" 0 grep -q 'ci/check-boot-slot\.sh' "$WORKFLOW"
 expect "workflow 打 [image.boot]" 0 grep -q '\[image\.boot\]' "$WORKFLOW"
 expect "workflow 用 compatible=lubancat-rk3566-v2" 0 grep -q 'compatible=lubancat-rk3566-v2' "$WORKFLOW"

@@ -5,22 +5,38 @@ Subject: [PATCH] rk3568: route boot partition and resource DTB by RAUC BOOT_SLOT
 需要按 RAUC/ab_boot 选出的槽位加载对应 boot 分区中的内核与 resource DTB：
 
 - disk/part.c：在 part_get_info_by_name_option() 非 SPL / 非 ANDROID_AB
-  路径中，当查询 "boot" 且 env 给出 BOOT_SLOT（或 BOOT_ORDER 首字符）为
-  'A'/'B' 时，优先查找 "boot_a"/"boot_b"；若分区表无 A/B boot 槽，借助
-  既有 none_slot_try 自动回落到 "boot"，对旧单槽卡零回归。
-- arch/arm/mach-rockchip/resource_img.c：rk3568_defconfig 开启了
-  CONFIG_DRM_ROCKCHIP，board_late_init() 里的 rockchip_show_logo() 会早于
-  ab_boot 触发 resource_scan() 并缓存 entry_head。新增槽位记录
-  resource_loaded_slot，当 BOOT_SLOT/BOOT_ORDER 切槽或回滚发生变化时释放
-  旧链表并重扫目标槽 DTB，杜绝跨槽读错 DTB。
+  路径中，当查询 "boot" 时优先按 BOOT_SLOT → BOOT_ORDER 首字符映射至
+  "boot_a"/"boot_b"；在 board_init() → init_kernel_dtb() 阶段，因为
+  initr_env_switch() 尚未把 eMMC env 切进来，BOOT_SLOT 与 BOOT_ORDER 均为空，
+  此时必须默认先查 "boot_a"（旧 5 分区单 boot 卡由既有 none_slot_try 自动
+  回落至 "boot"），否则 init_kernel_dtb() 返回 -ENODEV/-EINVAL 导致
+  regulators_enable_boot_on() 跳过 RK809 PMIC 上电，内核在 npu 电源域 panic。
+- arch/arm/mach-rockchip/resource_img.c & resource_img.h：追踪已加载槽位
+  resource_loaded_slot，并在 BOOT_SLOT 变化时释放旧链表、重扫目标槽 DTB，
+  同时导出 rockchip_resource_slot_changed()。
+- common/image-android.c：IMG_RK_DTB 分支在 gd->fdt_blob == fdt_addr_r 且
+  rockchip_resource_slot_changed() 为真时（典型：init_kernel_dtb 先加载了
+  boot_a，随后 ab_boot 切到 B 槽）释放旧 MEM_FDT 预留并重新从目标槽加载 DTB，
+  保证内核拿到与当前槽严格匹配的 DTB。
 
 Upstream-Status: Inappropriate [board-specific OTA enablement]
 
+diff --git a/arch/arm/include/asm/arch-rockchip/resource_img.h b/arch/arm/include/asm/arch-rockchip/resource_img.h
+index aa6cb0b..af6449c 100644
+--- a/arch/arm/include/asm/arch-rockchip/resource_img.h
++++ b/arch/arm/include/asm/arch-rockchip/resource_img.h
+@@ -56,5 +56,6 @@ int rockchip_read_resource_file(void *buf, const char *name, int blk_offset, int
+  * @hash_size: hash value length
+  */
+ int rockchip_read_resource_dtb(void *fdt_addr, char **hash, int *hash_size);
++bool rockchip_resource_slot_changed(void);
+ 
+ #endif
 diff --git a/arch/arm/mach-rockchip/resource_img.c b/arch/arm/mach-rockchip/resource_img.c
-index c2f0989..3cba276 100644
+index c2f0989..ebd3b1d 100644
 --- a/arch/arm/mach-rockchip/resource_img.c
 +++ b/arch/arm/mach-rockchip/resource_img.c
-@@ -94,6 +94,31 @@ struct resource_entry {
+@@ -94,6 +94,37 @@ struct resource_entry {
  
  LIST_HEAD(entry_head);
  
@@ -49,10 +65,16 @@ index c2f0989..3cba276 100644
 +	}
 +}
 +
++bool rockchip_resource_slot_changed(void)
++{
++	return !list_empty(&entry_head) &&
++	       resource_loaded_slot != resource_active_slot();
++}
++
  static int resource_check_header(struct resource_img_hdr *hdr)
  {
  	return memcmp(RESOURCE_MAGIC, hdr->magic, RESOURCE_MAGIC_SIZE);
-@@ -358,6 +383,7 @@ static int resource_default(struct blk_desc *desc,
+@@ -358,6 +389,7 @@ static int resource_default(struct blk_desc *desc,
  static int resource_scan(void)
  {
  	struct blk_desc *desc = rockchip_get_bootdev();
@@ -60,7 +82,7 @@ index c2f0989..3cba276 100644
  	__maybe_unused int ret;
  
  	if (!desc) {
-@@ -365,8 +391,15 @@ static int resource_scan(void)
+@@ -365,8 +397,15 @@ static int resource_scan(void)
  		return -ENODEV;
  	}
  
@@ -78,11 +100,32 @@ index c2f0989..3cba276 100644
  
  #ifdef CONFIG_ROCKCHIP_FIT_IMAGE
  	ret = fit_image_init_resource(desc);
+diff --git a/common/image-android.c b/common/image-android.c
+index a77c0f3..06489a7 100644
+--- a/common/image-android.c
++++ b/common/image-android.c
+@@ -616,8 +616,15 @@ static int image_load(img_t img, struct andr_img_hdr *hdr,
+ #ifdef CONFIG_RKIMG_BOOTLOADER
+ 		/* No going further, it handles DTBO, HW-ID, etc */
+ 		buffer = (void *)env_get_ulong("fdt_addr_r", 16, 0);
+-		if (gd->fdt_blob != (void *)buffer)
++		if (gd->fdt_blob != (void *)buffer) {
+ 			ret = rockchip_read_dtb_file(buffer);
++		}
++#ifdef CONFIG_ROCKCHIP_RESOURCE_IMAGE
++		else if (rockchip_resource_slot_changed()) {
++			sysmem_free((phys_addr_t)buffer);
++			ret = rockchip_read_dtb_file(buffer);
++		}
++#endif
+ #endif
+ 		return ret < 0 ? ret : 0;
+ 	default:
 diff --git a/disk/part.c b/disk/part.c
-index 182c037..49b22c4 100644
+index 182c037..d283113 100644
 --- a/disk/part.c
 +++ b/disk/part.c
-@@ -714,6 +714,18 @@ static int part_get_info_by_name_option(struct blk_desc *dev_desc,
+@@ -714,6 +714,16 @@ static int part_get_info_by_name_option(struct blk_desc *dev_desc,
  	if (spl_ab_append_part_slot(dev_desc, name, name_slot))
  		return -1;
  	full_name = name_slot;
@@ -92,11 +135,9 @@ index 182c037..49b22c4 100644
 +
 +		if (!order || !*order)
 +			order = env_get("BOOT_ORDER");
-+		if (order && (*order == 'A' || *order == 'B')) {
-+			snprintf(name_slot, sizeof(name_slot), "boot_%c",
-+				 (*order == 'B') ? 'b' : 'a');
-+			full_name = name_slot;
-+		}
++		snprintf(name_slot, sizeof(name_slot), "boot_%c",
++			 (order && *order == 'B') ? 'b' : 'a');
++		full_name = name_slot;
 +	}
  #endif
  
