@@ -476,6 +476,9 @@ jobs:
           subnode() {
             awk -v n="$1" '$0 ~ "^\t\t"n" \\{" {f=1} f {print} f && /^\t\t};/ {exit}'
           }
+          has_prop() {
+            awk -v p="$1" '$0 == "\t\t" p {found=1} END {exit !found}'
+          }
 
           fail=0
           # GPIO0_A6 在本板是 GMAC1_RSTn;vcc5v0-host-regulator 必须删掉 EVB2 的
@@ -505,7 +508,7 @@ jobs:
             fail=1
           fi
           # 7 寸 MIPI 屏(EBF410173, 1024x600)走 VP0 -> DSI1;关闭 DSI0 与 HDMI。
-          if ! node dsi@fe070000 | grep -q '^\t\tstatus = "okay";'; then
+          if ! node dsi@fe070000 | has_prop 'status = "okay";'; then
             echo "::error::dsi@fe070000 未启用(7寸 MIPI 屏要求 DSI1 okay)"
             fail=1
           fi
@@ -514,11 +517,11 @@ jobs:
             echo "::error::dsi@fe070000 的显示时序不是 1024x600 (0x400 x 0x258)"
             fail=1
           fi
-          if ! node dsi@fe060000 | grep -q '^\t\tstatus = "disabled";'; then
+          if ! node dsi@fe060000 | has_prop 'status = "disabled";'; then
             echo "::error::dsi@fe060000 未关闭(应关闭 EVB2 默认的 DSI0)"
             fail=1
           fi
-          if ! node hdmi@fe0a0000 | grep -q '^\t\tstatus = "disabled";'; then
+          if ! node hdmi@fe0a0000 | has_prop 'status = "disabled";'; then
             echo "::error::hdmi@fe0a0000 未关闭(应释放 VP0 给 DSI1)"
             fail=1
           fi
