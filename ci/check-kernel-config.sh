@@ -1,5 +1,5 @@
 #!/bin/sh
-# 断言最终内核 .config 含 container.cfg 与 ota.cfg 要求的项。
+# 断言最终内核 .config 含 container.cfg、ota.cfg 与 display.cfg 要求的项。
 #
 # 真编译时 .config 在 linux-rockchip 的 standard-build/。内核配方被
 # rm_work 自动排除(poky rm_work.bbclass 的 inject_rm_work),所以编译过
@@ -21,6 +21,7 @@ esac
 
 FRAG_CONTAINER=$REPO/meta-lubancat/recipes-kernel/linux/files/container.cfg
 FRAG_OTA=$REPO/meta-lubancat/recipes-kernel/linux/files/ota.cfg
+FRAG_DISPLAY=$REPO/meta-lubancat/recipes-kernel/linux/files/display.cfg
 CODE=${BITBAKE_CODE:-}
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
@@ -210,7 +211,7 @@ fi
 fail=0
 miss=""
 expected=0
-for frag in "$FRAG_CONTAINER" "$FRAG_OTA"; do
+for frag in "$FRAG_CONTAINER" "$FRAG_OTA" "$FRAG_DISPLAY"; do
 	[ -f "$frag" ] || {
 		note "::error::找不到 fragment:$frag"
 		exit 1
@@ -229,6 +230,11 @@ if ! grep -q '^CONFIG_PANIC_TIMEOUT=10$' "$cfg"; then
 	note "::error::CONFIG_PANIC_TIMEOUT 不是 10 —— panic 不重启,回退网失效"
 	fail=1
 fi
+# 禁止 framebuffer console 抢写 /dev/fb0 HUD。
+if grep -q '^CONFIG_FRAMEBUFFER_CONSOLE=y$' "$cfg"; then
+	note "::error::CONFIG_FRAMEBUFFER_CONSOLE=y 会把控制台光标刷在 /dev/fb0 HUD 上"
+	fail=1
+fi
 if [ -n "$miss" ]; then
 	note "::error::这些项没进最终 .config(多半是 depends on 没满足):$miss"
 fi
@@ -237,7 +243,7 @@ fi
 	echo "### 内核配置自查"
 	echo "来源: $cfg"
 	if [ "$fail" -eq 0 ]; then
-		echo "container.cfg + ota.cfg 共 $expected 项全部落进 .config。"
+		echo "container.cfg + ota.cfg + display.cfg 共 $expected 项全部落进 .config。"
 	else
 		echo "缺:$miss"
 	fi

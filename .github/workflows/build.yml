@@ -473,6 +473,9 @@ jobs:
           node() {
             awk -v n="$1" '$0 ~ "^\t"n" \\{" {f=1} f {print} f && /^\t};/ {exit}' /tmp/board.dts
           }
+          subnode() {
+            awk -v n="$1" '$0 ~ "^\t\t"n" \\{" {f=1} f {print} f && /^\t\t};/ {exit}'
+          }
 
           fail=0
           # GPIO0_A6 在本板是 GMAC1_RSTn;vcc5v0-host-regulator 必须删掉 EVB2 的
@@ -501,6 +504,37 @@ jobs:
             echo "::error::vcc3v3-wlan-regulator 的 gpio 不是 <gpio0 29 ACTIVE_LOW>"
             fail=1
           fi
+          # 7 寸 MIPI 屏(EBF410173, 1024x600)走 VP0 -> DSI1;关闭 DSI0 与 HDMI。
+          if ! node dsi@fe070000 | grep -q '^\t\tstatus = "okay";'; then
+            echo "::error::dsi@fe070000 未启用(7寸 MIPI 屏要求 DSI1 okay)"
+            fail=1
+          fi
+          if ! node dsi@fe070000 | grep -qE 'hactive = <0x0*400>;' || \
+             ! node dsi@fe070000 | grep -qE 'vactive = <0x0*258>;'; then
+            echo "::error::dsi@fe070000 的显示时序不是 1024x600 (0x400 x 0x258)"
+            fail=1
+          fi
+          if ! node dsi@fe060000 | grep -q '^\t\tstatus = "disabled";'; then
+            echo "::error::dsi@fe060000 未关闭(应关闭 EVB2 默认的 DSI0)"
+            fail=1
+          fi
+          if ! node hdmi@fe0a0000 | grep -q '^\t\tstatus = "disabled";'; then
+            echo "::error::hdmi@fe0a0000 未关闭(应释放 VP0 给 DSI1)"
+            fail=1
+          fi
+          # 0x1d = 29 = RK_PD5(GPIO3_D5),0x00 = GPIO_ACTIVE_HIGH(MIPI1_PWR_EN)。
+          if ! node mipi-dsi1-power-regulator | grep -qE 'gpio = <0x[0-9a-f]+ 0x1d 0x0?0>;'; then
+            echo "::error::mipi-dsi1-power-regulator 的 gpio 不是 <gpio3 RK_PD5 ACTIVE_HIGH>"
+            fail=1
+          fi
+          if ! node i2c@fe5e0000 | subnode gt911@5d | grep -q '"goodix,gt911"'; then
+            echo "::error::i2c@fe5e0000 下缺少 goodix,gt911@5d 触控节点"
+            fail=1
+          fi
+          if node i2c@fe5e0000 | subnode mxc6655xa@15 | grep -q 'status = "okay";'; then
+            echo "::error::i2c@fe5e0000 下的 EVB2 mxc6655xa@15 仍为 okay"
+            fail=1
+          fi
           {
             echo "### dtb 自查"
             echo '```'
@@ -508,6 +542,9 @@ jobs:
             node vcc5v0-usb30-host-regulator
             node rk809-sound
             node vcc3v3-wlan-regulator
+            node mipi-dsi1-power-regulator
+            node i2c@fe5e0000 | subnode gt911@5d
+            node dsi@fe070000 | grep -E 'status =|hactive =|vactive =' | head -n 10
             echo '```'
           } | tee -a $GITHUB_STEP_SUMMARY
           exit $fail

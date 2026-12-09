@@ -149,6 +149,7 @@ rm -rf "$rf"
 echo "== kernel config"
 frag_c=$ROOT/meta-lubancat/recipes-kernel/linux/files/container.cfg
 frag_o=$ROOT/meta-lubancat/recipes-kernel/linux/files/ota.cfg
+frag_d=$ROOT/meta-lubancat/recipes-kernel/linux/files/display.cfg
 if grep -qx 'CONFIG_BLK_DEV_NBD=y' "$frag_o" && ! grep -q '^CONFIG_BLK_DEV_NBD=m' "$frag_o"; then
 	echo "  ok   ota.cfg 要求 CONFIG_BLK_DEV_NBD=y(流式安装不能等模块)"
 else
@@ -157,16 +158,31 @@ else
 fi
 good=$(mktemp)
 {
-	sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=y.*/\1=y/p' "$frag_c" "$frag_o"
-	sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=\([0-9][0-9]*\).*/\1=\2/p' "$frag_c" "$frag_o"
+	sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=y.*/\1=y/p' "$frag_c" "$frag_o" "$frag_d"
+	sed -n 's/^\(CONFIG_[A-Z0-9_]*\)=\([0-9][0-9]*\).*/\1=\2/p' "$frag_c" "$frag_o" "$frag_d"
 } > "$good"
 bad=$(mktemp)
 grep -v '^CONFIG_DM_VERITY=' "$good" > "$bad"
+bad_nogoodix=$(mktemp)
+grep -v '^CONFIG_TOUCHSCREEN_GOODIX=' "$good" > "$bad_nogoodix"
+bad_fbcon=$(mktemp)
+{
+	cat "$good"
+	echo "CONFIG_FRAMEBUFFER_CONSOLE=y"
+} > "$bad_fbcon"
 
 fix=$(mktemp -d)
 mkdir -p "$fix/build/tmp/work/linux-rockchip/6.1/linux-rockchip-6.1/linux-rk3566-standard-build"
 cp "$good" "$fix/build/tmp/work/linux-rockchip/6.1/linux-rockchip-6.1/linux-rk3566-standard-build/.config"
 expect "workdir 命中且项齐" 0 env WORK_ROOT="$fix" BITBAKE_CODE=0 ci/check-kernel-config.sh
+
+cp "$bad_nogoodix" "$fix/build/tmp/work/linux-rockchip/6.1/linux-rockchip-6.1/linux-rk3566-standard-build/.config"
+expect "缺 CONFIG_TOUCHSCREEN_GOODIX 失败" 1 env WORK_ROOT="$fix" BITBAKE_CODE=0 ci/check-kernel-config.sh
+
+cp "$bad_fbcon" "$fix/build/tmp/work/linux-rockchip/6.1/linux-rockchip-6.1/linux-rk3566-standard-build/.config"
+expect "含 CONFIG_FRAMEBUFFER_CONSOLE=y 失败" 1 env WORK_ROOT="$fix" BITBAKE_CODE=0 ci/check-kernel-config.sh
+
+cp "$good" "$fix/build/tmp/work/linux-rockchip/6.1/linux-rockchip-6.1/linux-rk3566-standard-build/.config"
 
 mkdir -p "$fix/build/sstate-cache/aa"
 sstate_root=$(mktemp -d)
@@ -200,7 +216,7 @@ empty=$(mktemp -d)
 expect "构建成功但没有任何 .config" 1 env WORK_ROOT="$empty" BITBAKE_CODE=0 ci/check-kernel-config.sh
 expect "墙钟到点且没有 .config" 0 env WORK_ROOT="$empty" BITBAKE_CODE=124 ci/check-kernel-config.sh
 rm -rf "$empty"
-rm -f "$good" "$bad"
+rm -f "$good" "$bad" "$bad_nogoodix" "$bad_fbcon"
 
 echo "== workflow 接线"
 grep -q 'ci/check-kernel-config.sh' .github/workflows/build.yml
