@@ -15,7 +15,7 @@ REQUIRED_DISTRO_FEATURES = "systemd"
 # build.yml 写进 local.conf(run_number-sha8),本地构建无此变量时落 "0",
 # 恒小于 CI 版本,永不误装。
 OTA_BASE_URL ??= "https://pub-b68514853b324ecaa66d426bae01a369.r2.dev"
-OTA_CHANNEL ??= "stable"
+OTA_CHANNEL ??= "stable-v2"
 OTA_VERSION ??= "0"
 
 SRC_URI = "file://ota-update \

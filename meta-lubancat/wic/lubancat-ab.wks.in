@@ -1,8 +1,9 @@
-# lubancat-ab —— A/B 双槽 OTA 布局(从 generic-gptdisk.wks.in 派生)
+# lubancat-ab —— 真 A/B 双槽 OTA 布局(从 generic-gptdisk.wks.in 派生)
 #
-# 与单槽版的差异只有尾三行:rootfs 一分为二(rootfs-a / rootfs-b),再加
-# 独立 data 分区(挂 /var/lib/containers)。boot 分区共享 —— 内核与 dtb
-# 不随槽切换,升级载荷按"共享 boot + 各自 rootfs"理解。
+# 6 分区真 A/B:boot 与 rootfs 均成对拆成 _a/_b(boot_a/boot_b 各钉死
+# 65536 KiB = 64 MiB,rootfs_a/rootfs_b 各钉死 6729594 KiB),再加独立
+# data 分区(挂 /var/lib/containers)。内核、DTB 与根文件系统随槽原子切换
+# 与自动回滚,不再受共享 boot 空间限制。
 #
 # 槽位识别用分区 UUID 的前缀(root=PARTUUID=614e0000-0000 是短前缀匹配,
 # 阶段 0 实测):
@@ -58,7 +59,8 @@ bootloader --ptable gpt
 part --source rawcopy --sourceparams="file=idblock.img" --align 32 --no-table
 part --source rawcopy --sourceparams="file=uboot.img" --part-name uboot --offset 2M
 part --source rawcopy --sourceparams="file=trust.img" --part-name trust --align 4
-part --source rawcopy --sourceparams="file=boot.img" --part-name boot --align 4
+part --source rawcopy --sourceparams="file=boot.img" --part-name boot_a --fixed-size 65536k --align 4096
+part --source rawcopy --sourceparams="file=boot.img" --part-name boot_b --fixed-size 65536k --align 4096
 part / --source rootfs --fstype ${RK_ROOTFS_TYPE} --part-name rootfs_a --uuid ${RK_ROOTDEV_UUID} --mkfs-extraopts "${RK_ROOTFS_EXTRAOPTS}" --fixed-size 6729594k --align 8192
 part / --source rootfs --fstype ${RK_ROOTFS_TYPE} --part-name rootfs_b --uuid ${RK_ROOTDEV_B_UUID} --mkfs-extraopts "${RK_ROOTFS_EXTRAOPTS}" --fixed-size 6729594k --align 8192
 part /var/lib/containers --fstype ext4 --part-name data --label data --use-label --size 2G --align 8192 --fsoptions "defaults,nofail,x-systemd.wants=lubancat-format-data.service,x-systemd.after=lubancat-format-data.service"

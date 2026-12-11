@@ -49,10 +49,11 @@ jobs:
           python3 ci/test-ab-boot.py
       - name: RAUC 签名密钥与镜像 keyring 自测
         run: ci/test-rauc-signing-key.sh
-      - name: 内核配置片段、OTA 客户端与 rootfs 槽位自测
+      - name: 内核配置片段、OTA 客户端与槽位自测
         run: |
           ci/test-ci-guards.sh
           ci/test-rootfs-slot.sh
+          ci/test-boot-slot.sh
           ci/test-ota-update.sh
       - name: 判断要不要编镜像
         id: decide
@@ -356,23 +357,23 @@ jobs:
           mapfile -t parts < <(grep ' : start=' <<<"$tab")
           fail=0
           n=${#parts[@]}
-          [ "$n" -eq 5 ] || { echo "::error::wic 分区数 $n ≠ 5 —— 布局漂移,system.conf 的 p3/p4 随之失效"; fail=1; }
-          names=('uboot' 'boot' 'rootfs_a' 'rootfs_b' 'data')
-          for i in 0 1 2 3 4; do
+          [ "$n" -eq 6 ] || { echo "::error::wic 分区数 $n ≠ 6 —— 布局漂移,system.conf 的 p2..p5 随之失效"; fail=1; }
+          names=('uboot' 'boot_a' 'boot_b' 'rootfs_a' 'rootfs_b' 'data')
+          for i in 0 1 2 3 4 5; do
             [ "$i" -lt "$n" ] || break
             if ! grep -q "name=\"${names[$i]}\"" <<<"${parts[$i]}"; then
               echo "::error::分区 $((i + 1)) 应为 ${names[$i]},实为:${parts[$i]}"
               fail=1
             fi
           done
-          # p3/p4 的 UUID 前缀 = machine conf 的 RK_ROOTDEV(_B)_UUID,与
+          # p4/p5 的 UUID 前缀 = machine conf 的 RK_ROOTDEV(_B)_UUID,与
           # root= 的 PARTUUID 前缀匹配同源(u-boot 钩子按它选槽)。
           # sfdisk dump 把 UUID 大写输出(util-linux 2.37 实测),-i 兜住两种写法
-          if [ "$n" -ge 3 ] && ! grep -qi 'uuid=614e0000' <<<"${parts[2]}"; then
-            echo "::error::p3 UUID 前缀非 614e0000 —— rootfs_a 挪号了"; fail=1
+          if [ "$n" -ge 4 ] && ! grep -qi 'uuid=614e0000' <<<"${parts[3]}"; then
+            echo "::error::p4 UUID 前缀非 614e0000 —— rootfs_a 挪号了"; fail=1
           fi
-          if [ "$n" -ge 4 ] && ! grep -qi 'uuid=61500000' <<<"${parts[3]}"; then
-            echo "::error::p4 UUID 前缀非 61500000 —— rootfs_b 挪号了"; fail=1
+          if [ "$n" -ge 5 ] && ! grep -qi 'uuid=61500000' <<<"${parts[4]}"; then
+            echo "::error::p5 UUID 前缀非 61500000 —— rootfs_b 挪号了"; fail=1
           fi
           if [ "$n" -ge 1 ] && ! grep -q 'start= *4096,' <<<"${parts[0]}"; then
             echo "::error::p1 起点非扇区 4096 —— u-boot env @0x1F8000 的空隙被挤压"; fail=1
@@ -420,6 +421,34 @@ jobs:
           fi
           exit "$rc"
 
+      - name: boot 槽位尺寸自查
+        if: always()
+        env:
+          BITBAKE_CODE: ${{ steps.bitbake.outputs.code }}
+        run: |
+          d=build/tmp/deploy/images/$MACHINE
+          if [ ! -d "$d" ]; then
+            if [ "${BITBAKE_CODE}" = "0" ]; then
+              echo "::error::构建成功却找不到 boot.img,槽位尺寸自查无从做起"
+              exit 1
+            fi
+            echo "::warning::构建未走到出片,跳过 boot 槽位尺寸自查"
+            exit 0
+          fi
+          set +e
+          ci/check-boot-slot.sh --deploy "$d"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 3 ]; then
+            if [ "${BITBAKE_CODE}" = "0" ]; then
+              echo "::error::构建成功却找不到 boot.img,槽位尺寸自查无从做起"
+              exit 1
+            fi
+            echo "::warning::构建未走到出片,跳过 boot 槽位尺寸自查"
+            exit 0
+          fi
+          exit "$rc"
+
       - name: dtb 自查
         if: always()
         run: |
@@ -444,12 +473,33 @@ jobs:
           node() {
             awk -v n="$1" '$0 ~ "^\t"n" \\{" {f=1} f {print} f && /^\t};/ {exit}' /tmp/board.dts
           }
+          subnode() {
+            awk -v n="$1" '$0 ~ "^\t\t"n" \\{" {f=1} f {print} f && /^\t\t};/ {exit}'
+          }
+          has_prop() {
+            awk -v p="$1" '$0 == "\t\t" p {found=1} END {exit !found}'
+          }
 
           fail=0
-          # GPIO0_A6 在本板是 GMAC1_RSTn。这个稳压器只要还留着 gpio,
-          # 它就会把引脚以 gpio + pinmux 两种身份占死,gmac1 拿 -EBUSY,没有网口。
-          if node vcc5v0-host-regulator | grep -qE '^\s+(gpio|pinctrl-0) = '; then
-            echo "::error::vcc5v0-host-regulator 还占着 gpio/pinctrl —— 网口会重新消失"
+          # GPIO0_A6 在本板是 GMAC1_RSTn;vcc5v0-host-regulator 必须删掉 EVB2 的
+          # pinctrl-0(vcc5v0_host_en = GPIO0_A6),并改为 GPIO3_A1(0x01 ACTIVE_HIGH)
+          # 驱动底板 U21 MT9700(J20A/J20B 双层 USB 2.0 5V VBUS)。
+          if node vcc5v0-host-regulator | grep -qE '^\s+pinctrl-0 = '; then
+            echo "::error::vcc5v0-host-regulator 还占着 pinctrl-0(GPIO0_A6) —— 网口会重新消失"
+            fail=1
+          fi
+          if ! node vcc5v0-host-regulator | grep -qE 'gpio = <0x[0-9a-f]+ 0x0?1 0x0?0>'; then
+            echo "::error::vcc5v0-host-regulator 的 gpio 不是 <gpio3 RK_PA1 ACTIVE_HIGH>"
+            fail=1
+          fi
+          # EVB2 的 rk809-sound 占用 GPIO3_A1 作 hp-det,必须解除否则与 USB20_HOST_PWR_EN 冲突。
+          if node rk809-sound | grep -qE '^\s+(hp-det-gpio|pinctrl-0) = '; then
+            echo "::error::rk809-sound 还占着 hp-det-gpio/pinctrl-0(GPIO3_A1) —— USB 2.0 5V 供电会冲突"
+            fail=1
+          fi
+          # 0x13 = 19 = RK_PC3(GPIO4_C3),0x00 = GPIO_ACTIVE_HIGH(U23 USB 3.0+2.0 5V VBUS)。
+          if ! node vcc5v0-usb30-host-regulator | grep -qE 'gpio = <0x[0-9a-f]+ 0x13 0x0?0>'; then
+            echo "::error::vcc5v0-usb30-host-regulator 的 gpio 不是 <gpio4 RK_PC3 ACTIVE_HIGH>"
             fail=1
           fi
           # 0x1d = 29 = GPIO0_D5,0x1 = GPIO_ACTIVE_LOW。少一样无线就不上电。
@@ -457,11 +507,47 @@ jobs:
             echo "::error::vcc3v3-wlan-regulator 的 gpio 不是 <gpio0 29 ACTIVE_LOW>"
             fail=1
           fi
+          # 7 寸 MIPI 屏(EBF410173, 1024x600)走 VP0 -> DSI1;关闭 DSI0 与 HDMI。
+          if ! node dsi@fe070000 | has_prop 'status = "okay";'; then
+            echo "::error::dsi@fe070000 未启用(7寸 MIPI 屏要求 DSI1 okay)"
+            fail=1
+          fi
+          if ! node dsi@fe070000 | grep -qE 'hactive = <0x0*400>;' || \
+             ! node dsi@fe070000 | grep -qE 'vactive = <0x0*258>;'; then
+            echo "::error::dsi@fe070000 的显示时序不是 1024x600 (0x400 x 0x258)"
+            fail=1
+          fi
+          if ! node dsi@fe060000 | has_prop 'status = "disabled";'; then
+            echo "::error::dsi@fe060000 未关闭(应关闭 EVB2 默认的 DSI0)"
+            fail=1
+          fi
+          if ! node hdmi@fe0a0000 | has_prop 'status = "disabled";'; then
+            echo "::error::hdmi@fe0a0000 未关闭(应释放 VP0 给 DSI1)"
+            fail=1
+          fi
+          # 0x1d = 29 = RK_PD5(GPIO3_D5),0x00 = GPIO_ACTIVE_HIGH(MIPI1_PWR_EN)。
+          if ! node mipi-dsi1-power-regulator | grep -qE 'gpio = <0x[0-9a-f]+ 0x1d 0x0?0>;'; then
+            echo "::error::mipi-dsi1-power-regulator 的 gpio 不是 <gpio3 RK_PD5 ACTIVE_HIGH>"
+            fail=1
+          fi
+          if ! node i2c@fe5e0000 | subnode gt911@5d | grep -q '"goodix,gt911"'; then
+            echo "::error::i2c@fe5e0000 下缺少 goodix,gt911@5d 触控节点"
+            fail=1
+          fi
+          if node i2c@fe5e0000 | subnode mxc6655xa@15 | grep -q 'status = "okay";'; then
+            echo "::error::i2c@fe5e0000 下的 EVB2 mxc6655xa@15 仍为 okay"
+            fail=1
+          fi
           {
             echo "### dtb 自查"
             echo '```'
             node vcc5v0-host-regulator
+            node vcc5v0-usb30-host-regulator
+            node rk809-sound
             node vcc3v3-wlan-regulator
+            node mipi-dsi1-power-regulator
+            node i2c@fe5e0000 | subnode gt911@5d
+            node dsi@fe070000 | grep -E 'status =|hactive =|vactive =' | head -n 10
             echo '```'
           } | tee -a $GITHUB_STEP_SUMMARY
           exit $fail
@@ -593,7 +679,7 @@ jobs:
       # 纯文档 push 到不了这个 job(gate 的 build_image=false)。
       # push 到 main 仍发布。其它分支的 push 和 workflow_dispatch 默认不发;
       # 只有显式 publish_ota=true 才改渠道。分支构建因此只出 artifact。
-      - name: 打 rauc bundle 并推 R2 stable 渠道
+      - name: 打 rauc bundle 并推 R2 stable-v2 渠道
         if: success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event.inputs.publish_ota == 'true')
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -628,8 +714,14 @@ jobs:
             echo "::error::bitbake 成功却找不到 rootfs.ext4,bundle 无从打起"
             exit 1
           fi
+          bootimg="$d/boot.img"
+          if [ ! -f "$bootimg" ]; then
+            echo "::error::bitbake 成功却找不到 boot.img,双 boot 槽 bundle 无从打起"
+            exit 1
+          fi
           # 装不进现有 A/B 槽就不签名、不上传。ls 可能拿到软链,脚本按目标文件的表观大小比。
           "${GITHUB_WORKSPACE}/ci/check-rootfs-slot.sh" --image "$rootfs"
+          "${GITHUB_WORKSPACE}/ci/check-boot-slot.sh" --image "$bootimg"
           ep="${{ secrets.R2_ENDPOINT }}"
           bucket="${{ vars.R2_BUCKET }}"
 
@@ -666,6 +758,9 @@ jobs:
           rootfs_real=$(readlink -f "$WS/$rootfs")
           ln -f "$rootfs_real" "$WS/build/ota-bundle/in/rootfs.ext4" 2>/dev/null \
             || cp -L "$WS/$rootfs" "$WS/build/ota-bundle/in/rootfs.ext4"
+          boot_real=$(readlink -f "$WS/$bootimg")
+          ln -f "$boot_real" "$WS/build/ota-bundle/in/boot.img" 2>/dev/null \
+            || cp -L "$WS/$bootimg" "$WS/build/ota-bundle/in/boot.img"
           # 钩子和它 source 的脚本必须一起进 bundle。RAUC 从 bundle 挂载点
           # 执行钩子,不会去新槽的根文件系统里找 persistent-common.sh。
           cp "$WS/meta-lubancat/recipes-core/persistent/files/rauc-slot-hook" \
@@ -675,7 +770,7 @@ jobs:
           chmod 0755 "$WS/build/ota-bundle/in/rauc-slot-hook"
           {
             echo "[update]"
-            echo "compatible=lubancat-rk3566"
+            echo "compatible=lubancat-rk3566-v2"
             echo "version=$OTA_VERSION"
             echo ""
             echo "[hooks]"
@@ -692,6 +787,9 @@ jobs:
             # RAUC 原生 4 KiB 块级差分:bundle 内附带 rootfs.ext4.block-hash-index,
             # 板端有 NBD 时仅通过 HTTP Range 拉取变化块,老内核仍兼容整包本地安装。
             echo "adaptive=block-hash-index"
+            echo ""
+            echo "[image.boot]"
+            echo "filename=boot.img"
           } > "$WS/build/ota-bundle/in/manifest.raucm"
 
           # 固定密钥对:--cert 是仓内公钥,--key 是上面核对过的临时私钥。
@@ -717,12 +815,14 @@ jobs:
             exit 1
           fi
           rm -f "$info_err"
-          echo "$info" | grep -Eq "^Compatible:[[:space:]]*'lubancat-rk3566'$" \
+          echo "$info" | grep -Eq "^Compatible:[[:space:]]*'lubancat-rk3566-v2'$" \
             || { echo "::error::bundle compatible 断言失败"; echo "$info"; exit 1; }
           echo "$info" | grep -Eq "^Version:[[:space:]]*'$OTA_VERSION'$" \
             || { echo "::error::bundle version 断言失败(期望 $OTA_VERSION)"; echo "$info"; exit 1; }
           echo "$info" | grep -Eq 'Hooks:[[:space:]]+pre-install post-install' \
             || { echo "::error::bundle 缺少 pre-install/post-install 钩子,覆盖有配置的槽时会丢掉那份配置"; echo "$info"; exit 1; }
+          echo "$info" | grep -Eq 'boot\.img' \
+            || { echo "::error::bundle 缺少 [image.boot] boot.img"; echo "$info"; exit 1; }
           echo "$info" | grep -Eq 'Adaptive:[[:space:]]+block-hash-index' \
             || { echo "::error::bundle 缺少 adaptive=block-hash-index,差分升级未生效"; echo "$info"; exit 1; }
 
@@ -731,7 +831,7 @@ jobs:
           # 往返自证,防 jq/写文件环节悄悄坏掉)
           sha=$(sha256sum build/ota-bundle/out/update.raucb | cut -d' ' -f1)
           jq -n --arg v "$OTA_VERSION" \
-                --arg u "$SSTATE_BASE_URL/ota/stable/$OTA_VERSION/update.raucb" \
+                --arg u "$SSTATE_BASE_URL/ota/stable-v2/$OTA_VERSION/update.raucb" \
                 --arg s "$sha" \
                 '{version:$v,url:$u,sha256:$s}' > build/ota-bundle/out/latest.json
           [ "$(jq -r .sha256 build/ota-bundle/out/latest.json)" = "$sha" ] \
@@ -756,7 +856,7 @@ jobs:
             if AWS_CONFIG_FILE="$s3cfg" AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3 \
                 aws --cli-connect-timeout 60 --cli-read-timeout 300 s3 cp \
                   build/ota-bundle/out/update.raucb \
-                  "s3://$bucket/ota/stable/$OTA_VERSION/update.raucb" \
+                  "s3://$bucket/ota/stable-v2/$OTA_VERSION/update.raucb" \
                   --endpoint-url "$ep" --only-show-errors; then
               upload_ok=1
               break
@@ -771,37 +871,37 @@ jobs:
           [ "$upload_ok" -eq 1 ] || { echo "::error::update.raucb 在 3 次尝试后仍未传到 R2"; exit 1; }
           # 指针最后写:S3 单对象 PUT 原子,读侧要么旧指针要么新指针
           aws s3 cp build/ota-bundle/out/latest.json \
-            "s3://$bucket/ota/stable/latest.json" \
+            "s3://$bucket/ota/stable-v2/latest.json" \
             --endpoint-url "$ep" --only-show-errors --content-type application/json
 
           # host 门③:匿名读回环 —— 板上 OTA 客户端拉 latest.json 走的就是
           # 这条无凭据 GET,发布完当场验一遍
-          got=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/stable/latest.json" | jq -r .version)
+          got=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/stable-v2/latest.json" | jq -r .version)
           [ "$got" = "$OTA_VERSION" ] \
             || { echo "::error::匿名读回环不符:latest.json version=$got,期望 $OTA_VERSION"; exit 1; }
 
           # 保留最近 3 个版本目录(run_number 数值序,含本轮);更旧的整目录
-          # 清掉。latest.json 在 ota/stable/ 顶层,不在任何版本目录里,不受影响。
+          # 清掉。latest.json 在 ota/stable-v2/ 顶层,不在任何版本目录里,不受影响。
           # 不加 --delimiter:s3 ls 高层命令不认它(run 36292748235 实测
           # ParamValidation,且错误被管道吞掉)——裸 ls 本来就吐 PRE 行。
           # 刚传完本轮版本目录,枚举必非空;空 = 枚举坏了,红,不静默。
-          versions=$(aws s3 ls "s3://$bucket/ota/stable/" --endpoint-url "$ep" \
+          versions=$(aws s3 ls "s3://$bucket/ota/stable-v2/" --endpoint-url "$ep" \
             | awk '$1 == "PRE" {print $2}' | sed 's:/$::' | grep -E '^[0-9]+-[0-9a-f]{8}$' | sort -t- -k1,1n)
           total=$(printf '%s\n' "$versions" | grep -c . || true)
-          [ "${total:-0}" -ge 1 ] || { echo "::error::ota/stable/ 版本目录枚举为空,retention 逻辑失效"; exit 1; }
+          [ "${total:-0}" -ge 1 ] || { echo "::error::ota/stable-v2/ 版本目录枚举为空,retention 逻辑失效"; exit 1; }
           if [ "$total" -gt 3 ]; then
             printf '%s\n' "$versions" | head -n $((total - 3)) | while read -r old; do
               echo "清理旧版本目录:$old"
-              aws s3 rm "s3://$bucket/ota/stable/$old/" --recursive \
+              aws s3 rm "s3://$bucket/ota/stable-v2/$old/" --recursive \
                 --endpoint-url "$ep" --only-show-errors
             done
           fi
 
           {
-            echo "## OTA stable 渠道"
+            echo "## OTA stable-v2 渠道"
             echo
             echo "- 版本:\`$OTA_VERSION\`"
-            echo "- bundle:ota/stable/$OTA_VERSION/update.raucb($(du -h build/ota-bundle/out/update.raucb | cut -f1))"
+            echo "- bundle:ota/stable-v2/$OTA_VERSION/update.raucb($(du -h build/ota-bundle/out/update.raucb | cut -f1))"
             echo "- latest.json:version/url/sha256 三字段,匿名读回环 ✓"
             echo "- 版本目录数:$total(保留最近 3 个)"
           } >> $GITHUB_STEP_SUMMARY

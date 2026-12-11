@@ -17,6 +17,8 @@ SRC_URI += "file://container.cfg"
 # ota.cfg 头注释)。kconfig 对依赖不满足的项静默丢弃,CI「内核配置自查」
 # 已把 ota.cfg 纳入符号断言,缺项即红。
 SRC_URI += "file://ota.cfg"
+# 7 寸 MIPI 屏直刷帧缓冲 (/dev/fb0) 与 GT911 电容触控 (/dev/input/event*)
+SRC_URI += "file://display.cfg"
 
 # 放在 do_configure 之前:此时 ${S} 已经解包好,而内核尚未开始配置/编译。
 do_configure:prepend() {

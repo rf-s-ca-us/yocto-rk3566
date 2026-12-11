@@ -12,8 +12,10 @@
 
 #include "rk3566-evb2-lp4x-v10.dtsi"
 #include "rk3568-linux.dtsi"
+#include <dt-bindings/display/drm_mipi_dsi.h>
 #include <dt-bindings/display/rockchip_vop.h>
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/rockchip.h>
 
 / {
@@ -64,21 +66,30 @@
  * EVB2 把 GPIO0_A6 当 USB 5V host 使能,以 gpio 和 pinmux(vcc5v0_host_en)
  * 两种身份占住它,又是 regulator-always-on,开机就占死不放。而本板这根脚是
  * GMAC1_RSTn —— EBF410160_SCH 与 EBF410159_SCH 两份原理图都标同一个网名。
- * 于是 gmac1 申请复位脚只能拿到 -EBUSY,MDIO 注册失败,网口连出现都不出现:
+ * 于是 gmac1 申请复位脚只能拿到 -EBUSY,MDIO 注册失败,网口连出现都不出现。
  *
- *   rk_gmac-dwmac fe010000.ethernet: error -EBUSY: Cannot register the MDIO bus
- *   rk_gmac-dwmac fe010000.ethernet: probe failed with error -16
+ * 与此同时,本板外置 USB-A 口的 5V VBUS 由两颗独立 MT9700 限流开关控制
+ * (EBF410160_SCH 第 13 页 "USB PORT / HOST Power"):
+ *   - U21 (J20A/J20B 双层 USB 2.0): USB20_HOST_PWR_EN = GPIO3_A1,高有效
+ *   - U23 (J18A/J18B USB 3.0+2.0):  USB30_HOST_PWR_EN = GPIO4_C3,高有效
  *
- * 实机验证过:运行时把这个稳压器 unbind 腾出引脚,再 bind rk_gmac-dwmac,
- * end1 立刻 "Link is Up - 100Mbps/Full",PHY 也经 MDIO 认到了。
+ * 板载 CH334F Hub(1a86:8091)由 VDD_3V3 供电、RTL8821CU 由 GPIO0_D5 供电,
+ * 所以原先只删掉 GPIO0_A6 时这两者仍能枚举,但全部 4 个外置 USB-A 口 VBUS 为 0V。
+ * 另外 EVB2 的 &rk809_sound 把 GPIO3_A1 占作 hp-det 输入脚(且挂了 hp_det pinctrl),
+ * 必须一并解除,否则 vcc5v0_host 无法申请 GPIO3_A1。
  *
- * 只删 gpio 与 pinmux、不删节点:USB 那边有消费者引用它,节点得留着,退化成
- * 常开固定电源即可。这根脚在本板不控任何 USB 电源 —— 它被占着的时候 USB
- * 集线器和无线模块照样枚举,可见 USB 供电与它无关。
+ * 实机验证过(108-2e6555ca):unbind rk809-sound 后通过 sysfs 将 gpio97(GPIO3_A1)
+ * 与 gpio147(GPIO4_C3) 拉高,插在 USB-A 口的 OV9732(0bda:5844) 立即枚举为 /dev/video18。
  */
+&rk809_sound {
+	/delete-property/ hp-det-gpio;
+	/delete-property/ pinctrl-names;
+	/delete-property/ pinctrl-0;
+};
+
 &vcc5v0_host {
-	/delete-property/ gpio;
-	/delete-property/ enable-active-high;
+	gpio = <&gpio3 RK_PA1 GPIO_ACTIVE_HIGH>;
+	enable-active-high;
 	/delete-property/ pinctrl-names;
 	/delete-property/ pinctrl-0;
 };
@@ -118,4 +129,282 @@
 		regulator-boot-on;
 		gpio = <&gpio0 RK_PD5 GPIO_ACTIVE_LOW>;
 	};
+
+	/*
+	 * J18A/J18B(USB 3.0 + USB 2.0 双层母座)5V VBUS 开关 U23(MT9700,2A 限流)。
+	 * EN 引脚接 USB30_HOST_PWR_EN = GPIO4_C3,高有效。(EBF410160_SCH 第 13 页)
+	 */
+	vcc5v0_usb30_host: vcc5v0-usb30-host-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_usb30_host";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+		regulator-boot-on;
+		enable-active-high;
+		gpio = <&gpio4 RK_PC3 GPIO_ACTIVE_HIGH>;
+		vin-supply = <&vcc5v0_usb>;
+	};
+
+	/*
+	 * 二轴视觉云台硬件 PWM 执行器(/dev/gimbal)。
+	 * 底板 PH2.0-4P 座 J35(丝印 UART1)引出 GPIO4_C5 与 GPIO4_C6,分别复用为
+	 * PWM12_M1(pan) 与 PWM13_M1(tilt);需同时禁掉共享同组引脚的 uart9。
+	 */
+	gimbal_pwm: gimbal-pwm {
+		compatible = "lubancat,gimbal-pwm";
+		pwms = <&pwm12 0 20000000 0>,
+		       <&pwm13 0 20000000 0>;
+		pwm-names = "pan", "tilt";
+		status = "okay";
+	};
+
+	/*
+	 * 7 寸 MIPI 屏(EBF410173)接底板 J22(MIPI_DSI_TX1, 30P 0.5mm FPC)。
+	 * MIPI1_PWR_EN = GPIO3_D5(高有效)同时控制 U29(5V0_IMAGE_2) 与
+	 * U31(3V3_IMAGE_2) 两颗 1A 限流开关。(EBF410160_SCH 第 15 页)
+	 */
+	mipi_dsi1_power: mipi-dsi1-power-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "mipi_dsi1_power";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+		enable-active-high;
+		gpio = <&gpio3 RK_PD5 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&mipi_dsi1_pwr_en>;
+	};
+};
+
+/*
+ * 单显独占 VP0 -> DSI1:关闭 EVB2 默认启用的 HDMI、DSI0 与冲突节点,
+ * 并释放被 EVB2 占用的 GPIO0_C5(PWR_5V_EN)、GPIO0_C7(EDP_BL_EN)、
+ * GPIO2_C1(DSI1_TE)、GPIO3_A3/A4、GPIO3_C1(PWR_3V3_EN) 等引脚。
+ */
+&hdmi {
+	status = "disabled";
+};
+
+&hdmi_in_vp0 {
+	status = "disabled";
+};
+
+&hdmi_in_vp1 {
+	status = "disabled";
+};
+
+&route_hdmi {
+	status = "disabled";
+};
+
+&hdmi_sound {
+	status = "disabled";
+};
+
+&dsi0 {
+	status = "disabled";
+};
+
+&dsi0_panel {
+	status = "disabled";
+};
+
+&dsi0_in_vp0 {
+	status = "disabled";
+};
+
+&dsi0_in_vp1 {
+	status = "disabled";
+};
+
+&route_dsi0 {
+	status = "disabled";
+};
+
+&video_phy0 {
+	status = "disabled";
+};
+
+&gt1x {
+	status = "disabled";
+};
+
+&mxc6655xa {
+	status = "disabled";
+};
+
+&wireless_bluetooth {
+	status = "disabled";
+};
+
+&vcc3v3_lcd0_n {
+	/delete-property/ gpio;
+	/delete-property/ enable-active-high;
+};
+
+&vcc3v3_lcd1_n {
+	/delete-property/ gpio;
+	/delete-property/ enable-active-high;
+};
+
+&pinctrl {
+	mipi-dsi1 {
+		mipi_dsi1_pwr_en: mipi-dsi1-pwr-en {
+			rockchip,pins = <3 RK_PD5 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		dsi1_rst_gpio: dsi1-rst-gpio {
+			rockchip,pins = <2 RK_PC2 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+
+		gt911_dsi1_gpio: gt911-dsi1-gpio {
+			rockchip,pins =
+				<2 RK_PC3 RK_FUNC_GPIO &pcfg_pull_none>,
+				<2 RK_PC4 RK_FUNC_GPIO &pcfg_pull_none>;
+		};
+	};
+};
+
+&pwm5 {
+	status = "okay";
+};
+
+&backlight1 {
+	status = "okay";
+	pwms = <&pwm5 0 50000 0>;
+	brightness-levels = <
+		  0
+		 95  96  97  98  99 100 101 102 103 104
+		105 106 107 108 109 110 111 112 113 114
+		115 116 117 118 119 120 121 122 123 124
+		125 126 127 128 129 130 131 132 133 134
+		135 136 137 138 139 140 141 142 143 144
+		145 146 147 148 149 150 151 152 153 154
+		155 156 157 158 159 160 161 162 163 164
+		165 166 167 168 169 170 171 172 173 174
+		175 176 177 178 179 180 181 182 183 184
+		185 186 187 188 189 190 191 192 193 194
+		195 196 197 198 199 200 201 202 203 204
+		205 206 207 208 209 210 211 212 213 214
+		215 216 217 218 219 220 221 222 223 224
+		225 226 227 228 229 230 231 232 233 234
+		235 236 237 238 239 240 241 242 243 244
+		245 246 247 248 249 250 251 252 253 254
+		255
+	>;
+	default-brightness-level = <120>;
+};
+
+&video_phy1 {
+	status = "okay";
+};
+
+&route_dsi1 {
+	status = "okay";
+	connect = <&vp0_out_dsi1>;
+};
+
+&dsi1_in_vp0 {
+	status = "okay";
+};
+
+&dsi1_in_vp1 {
+	status = "disabled";
+};
+
+&dsi1 {
+	status = "okay";
+};
+
+&dsi1_panel {
+	status = "okay";
+	power-supply = <&mipi_dsi1_power>;
+	backlight = <&backlight1>;
+	reset-gpios = <&gpio2 RK_PC2 GPIO_ACTIVE_LOW>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&dsi1_rst_gpio>;
+
+	enable-delay-ms = <35>;
+	prepare-delay-ms = <6>;
+	reset-delay-ms = <0>;
+	init-delay-ms = <20>;
+	unprepare-delay-ms = <0>;
+	disable-delay-ms = <20>;
+
+	width-mm = <154>;
+	height-mm = <86>;
+
+	dsi,flags = <(MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_MODE_LPM)>;
+	dsi,format = <MIPI_DSI_FMT_RGB888>;
+	dsi,lanes = <4>;
+
+	panel-init-sequence = [
+		15 00 02 80 AC
+		15 00 02 81 B8
+		15 00 02 82 09
+		15 00 02 83 78
+		15 00 02 84 7f
+		15 00 02 85 bb
+		15 00 02 86 70
+	];
+
+	panel-exit-sequence = [
+		05 78 01 28
+		05 00 01 10
+	];
+};
+
+&dsi1_timing0 {
+	clock-frequency = <51669000>;
+	hactive = <1024>;
+	vactive = <600>;
+	hfront-porch = <160>;
+	hsync-len = <10>;
+	hback-porch = <160>;
+	vfront-porch = <12>;
+	vsync-len = <1>;
+	vback-porch = <23>;
+	hsync-active = <0>;
+	vsync-active = <0>;
+	de-active = <0>;
+	pixelclk-active = <0>;
+};
+
+&i2c5 {
+	status = "okay";
+	clock-frequency = <100000>;
+
+	gt911_dsi1: gt911@5d {
+		status = "okay";
+		compatible = "goodix,gt911";
+		reg = <0x5d>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&gt911_dsi1_gpio>;
+		interrupt-parent = <&gpio2>;
+		interrupts = <RK_PC3 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&gpio2 RK_PC4 GPIO_ACTIVE_LOW>;
+		irq-gpios = <&gpio2 RK_PC3 GPIO_ACTIVE_HIGH>;
+		AVDD28-supply = <&mipi_dsi1_power>;
+		VDDIO-supply = <&mipi_dsi1_power>;
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
+	};
+};
+
+&uart9 {
+	status = "disabled";
+};
+
+&pwm12 {
+	pinctrl-names = "active";
+	pinctrl-0 = <&pwm12m1_pins>;
+	status = "okay";
+};
+
+&pwm13 {
+	pinctrl-names = "active";
+	pinctrl-0 = <&pwm13m1_pins>;
+	status = "okay";
 };

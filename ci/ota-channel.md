@@ -19,7 +19,7 @@
 
 ## latest.json
 
-    {"version":"1234-a93658f2","url":"<基址>/ota/stable/1234-a93658f2/update.raucb","sha256":"<bundle 哈希>"}
+    {"version":"1234-a93658f2","url":"<基址>/ota/stable-v2/1234-a93658f2/update.raucb","sha256":"<bundle 哈希>"}
 
 | 字段 | 约定 |
 |---|---|
@@ -38,7 +38,7 @@ bundle 先传 → latest.json 后传(S3 单对象 PUT 原子)。读侧要么看�
 ## 保留策略
 
 最近 **3** 个版本目录(run_number 数值序,含本轮);更旧的 `aws s3 rm --recursive`
-清掉。latest.json 在 `ota/stable/` 顶层,不属于任何版本目录,不受清理影响。
+清掉。latest.json 在 `ota/stable-v2/` 顶层,不属于任何版本目录,不受清理影响。
 
 ## 版本比对与回滚
 

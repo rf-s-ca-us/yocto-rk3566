@@ -34,6 +34,9 @@ do_image_wic_ufs() {
 # image > slot 时拒绝)。持久数据/容器/Hermes 均落在独立 data 分区。
 IMAGE_OVERHEAD_FACTOR = "1.3"
 IMAGE_ROOTFS_EXTRA_SPACE = "524288"
+# RAUC adaptive=block-hash-index 按 4 KiB 块建索引,要求 rootfs.ext4 字节数
+# 为 4096 整数倍;poky 默认 IMAGE_ROOTFS_ALIGNMENT=1 KiB 可能落在非 4 KiB 对齐尺寸。
+IMAGE_ROOTFS_ALIGNMENT = "4"
 # 在本文件解析时展开。匿名 python 执行时 FILE 可能已经指向同目录下的
 # bbappend,不能再拿 FILE 去拼路径。
 LUBANCAT_AB_WKS := "${THISDIR}/../../wic/lubancat-ab.wks.in"
@@ -87,6 +90,9 @@ IMAGE_INSTALL:append = " lubancat-netcfg"
 # 板载 TL8821CUB 的驱动不在树内,见 rtl8821cu recipe。装 wpa-supplicant 才谈得上
 # 连 AP —— 有了驱动没有它,只是多一个 wlan0 躺在那里。
 IMAGE_INSTALL:append = " kernel-module-8821cu wpa-supplicant"
+
+# 二轴云台硬件 PWM 驱动(/dev/gimbal,绑定底板 J35 的 PWM12_M1 + PWM13_M1)。
+IMAGE_INSTALL:append = " kernel-module-gimbal-pwm"
 
 # 地址通了还得进得去:镜像里只有 sshd 没有任何凭据,root 密码为空而 sshd 不收
 # 空密码。塞开发机的公钥,重烧一次仍然进得去。lubancat-reverse-ssh 仅打包通用

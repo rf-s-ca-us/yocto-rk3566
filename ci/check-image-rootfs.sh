@@ -48,11 +48,15 @@ ext4_symlink_target() {
 if ext4_exists /etc/rauc/system.conf; then
 	conf_content=$(ext4_cat /etc/rauc/system.conf)
 	for line_re in \
-		'compatible=lubancat-rk3566' \
+		'compatible=lubancat-rk3566-v2' \
 		'bootloader=uboot' \
 		'data-directory=/var/lib/containers/ota/rauc-data' \
+		'device=/dev/mmcblk0p2' \
 		'device=/dev/mmcblk0p3' \
 		'device=/dev/mmcblk0p4' \
+		'device=/dev/mmcblk0p5' \
+		'parent=rootfs\.0' \
+		'parent=rootfs\.1' \
 		'bootname=A' \
 		'bootname=B'
 	do
