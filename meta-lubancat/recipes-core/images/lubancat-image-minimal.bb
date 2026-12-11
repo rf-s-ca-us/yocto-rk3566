@@ -138,6 +138,10 @@ IMAGE_INSTALL:append = " e2fsprogs-mke2fs"
 # 同一场实机验收的第二处:podman 默认能力表缺 NET_RAW,容器内 ping 全灭而
 # DNS/HTTP 出网正常,验收门与现实错位。containers.conf 由本层 recipe 显式给齐。
 IMAGE_INSTALL:append = " lubancat-containers-conf"
+
+# Meetup 7 寸 MIPI 屏全屏状态展示与真实 RAUC 进度动画 CLI
+IMAGE_INSTALL:append = " meetup-demo"
+
 lubancat_fstab_data() {
     if ! grep -q "^LABEL=data" ${IMAGE_ROOTFS}/etc/fstab; then
         # x-systemd.* 让挂载等空白分区格式化结束。nofail:没有 data 分区时不卡启动。

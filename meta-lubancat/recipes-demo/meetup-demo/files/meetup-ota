@@ -1,0 +1,66 @@
+#!/bin/sh
+# meetup-ota — CLI wrapper for Grok Bot / Meetup live A/B OTA demo
+set -eu
+
+MEETUP_DISPLAY_BIN="${MEETUP_DISPLAY_BIN:-/usr/bin/meetup-display}"
+MEETUP_WORKER_BIN="${MEETUP_WORKER_BIN:-/usr/libexec/meetup-demo/meetup-ota-worker}"
+MEETUP_DEFAULT_BUNDLE="${MEETUP_DEFAULT_BUNDLE:-/var/lib/containers/ota/rk3566-v1.1.raucb}"
+MEETUP_STATE_FILE="${MEETUP_STATE_FILE:-/run/meetup-ota-state.json}"
+
+json_escape() {
+	printf '%s' "$1" | awk '{
+		gsub(/\\/, "\\\\");
+		gsub(/"/, "\\\"");
+		gsub(/\r/, "");
+		printf "%s", $0;
+	}'
+}
+
+usage() {
+	cat >&2 <<'EOF'
+Usage:
+  meetup-ota status
+  meetup-ota start [bundle_path_or_url]
+  meetup-ota reset-demo
+EOF
+	exit 2
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || usage
+
+case "$cmd" in
+	status)
+		exec "$MEETUP_DISPLAY_BIN" --print-status
+		;;
+	start)
+		target=${2:-$MEETUP_DEFAULT_BUNDLE}
+		if systemctl is-active --quiet meetup-ota-install.service 2>/dev/null; then
+			printf '{"status":"busy","error":"meetup-ota-install.service already active"}\n' >&2
+			exit 1
+		fi
+		systemctl reset-failed meetup-ota-install.service >/dev/null 2>&1 || true
+		systemd-run --unit=meetup-ota-install --collect --no-block \
+			"$MEETUP_WORKER_BIN" "$target" >/dev/null 2>&1
+		esc_target=$(json_escape "$target")
+		printf '{"status":"started","unit":"meetup-ota-install.service","bundle":"%s"}\n' "$esc_target"
+		;;
+	reset-demo)
+		if systemctl is-active --quiet meetup-ota-install.service 2>/dev/null; then
+			printf '{"status":"busy","error":"meetup-ota-install.service active"}\n' >&2
+			exit 1
+		fi
+		rauc status mark-active rootfs.0 >/dev/null
+		fw_setenv upgrade_available 0
+		fw_setenv bootcount 0
+		rm -f "$MEETUP_STATE_FILE"
+		printf '{"status":"resetting","target_slot":"A"}\n'
+		systemctl reset-failed meetup-ota-reset.service >/dev/null 2>&1 || true
+		systemd-run --unit=meetup-ota-reset --collect --no-block \
+			/bin/sh -c 'sleep 1; systemctl stop vps1-reverse-ssh.service >/dev/null 2>&1 || true; systemctl reboot' \
+			>/dev/null 2>&1
+		;;
+	*)
+		usage
+		;;
+esac

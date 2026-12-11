@@ -55,6 +55,7 @@ jobs:
           ci/test-rootfs-slot.sh
           ci/test-boot-slot.sh
           ci/test-ota-update.sh
+          ci/test-meetup-ota.sh
       - name: 判断要不要编镜像
         id: decide
         env:
@@ -679,8 +680,8 @@ jobs:
       # 纯文档 push 到不了这个 job(gate 的 build_image=false)。
       # push 到 main 仍发布。其它分支的 push 和 workflow_dispatch 默认不发;
       # 只有显式 publish_ota=true 才改渠道。分支构建因此只出 artifact。
-      - name: 打 rauc bundle 并推 R2 stable-v2 渠道
-        if: success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event.inputs.publish_ota == 'true')
+      - name: 打 rauc bundle 并推 R2 渠道 (stable-v2 / meetup)
+        if: success() && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event.inputs.publish_ota == 'true' || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'))
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -694,6 +695,13 @@ jobs:
             echo "::warning::bitbake exit $code,本轮没有完整 rootfs,跳过 OTA bundle"
             exit 0
           fi
+          publish_mode="meetup"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            publish_mode="stable"
+          elif [ "${{ github.event.inputs.publish_ota }}" = "true" ]; then
+            publish_mode="stable"
+          fi
+
           # main 上发布必须有签名密钥。放在 R2 凭据判断之前:secret 没配时
           # 不能被「凭据不全就跳过」吞成绿。
           if [ "${GITHUB_REF:-}" = "refs/heads/main" ] && [ -z "${RAUC_SIGNING_KEY:-}" ]; then
@@ -708,26 +716,9 @@ jobs:
           fi
           [ -n "${OTA_VERSION:-}" ] || { echo "::error::OTA_VERSION 为空,生成构建配置步没注入"; exit 1; }
 
-          d=build/tmp/deploy/images/$MACHINE
-          rootfs=$(ls -1 "$d"/*.rootfs.ext4 2>/dev/null | head -1) || true
-          if [ -z "${rootfs:-}" ]; then
-            echo "::error::bitbake 成功却找不到 rootfs.ext4,bundle 无从打起"
-            exit 1
-          fi
-          bootimg="$d/boot.img"
-          if [ ! -f "$bootimg" ]; then
-            echo "::error::bitbake 成功却找不到 boot.img,双 boot 槽 bundle 无从打起"
-            exit 1
-          fi
-          # 装不进现有 A/B 槽就不签名、不上传。ls 可能拿到软链,脚本按目标文件的表观大小比。
-          "${GITHUB_WORKSPACE}/ci/check-rootfs-slot.sh" --image "$rootfs"
-          "${GITHUB_WORKSPACE}/ci/check-boot-slot.sh" --image "$bootimg"
+          WS=$GITHUB_WORKSPACE
           ep="${{ secrets.R2_ENDPOINT }}"
           bucket="${{ vars.R2_BUCKET }}"
-
-          # 签名密钥在跑 rauc-native 之前就核对。配错 secret 时不必再等一轮
-          # native 构建。私钥只落在 /tmp 的 600 文件里,核对完立刻从环境里去掉,
-          # 避免后面的 bitbake 把它卷进任务环境。
           cert="${GITHUB_WORKSPACE}/meta-lubancat/recipes-core/ota/files/keyring.pem"
           sign_key=$(mktemp)
           chmod 600 "$sign_key"
@@ -735,111 +726,6 @@ jobs:
           "${GITHUB_WORKSPACE}/ci/prepare-rauc-signing-key.sh" "$cert" "$sign_key"
           unset RAUC_SIGNING_KEY
 
-          # rauc-native 与 squashfs-tools-native 已在主构建步一同编完;
-          # 仅在自定义 TARGET 未覆盖它们时回退补编一次。
-          export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
-          . layers/poky/oe-init-build-env build >/dev/null
-          rwork=$(bitbake-getvar -r rauc-native --value WORKDIR)
-          rsys=$(bitbake-getvar -r rauc-native --value RECIPE_SYSROOT_NATIVE)
-          rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1) || true
-          if [ ! -x "${rauc_path:-}" ] || [ ! -x "$rsys/usr/bin/mksquashfs" ]; then
-            timeout 20m bitbake rauc-native squashfs-tools-native
-            rwork=$(bitbake-getvar -r rauc-native --value WORKDIR)
-            rsys=$(bitbake-getvar -r rauc-native --value RECIPE_SYSROOT_NATIVE)
-            rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1) || true
-          fi
-          [ -x "${rauc_path:-}" ] || { echo "::error::rauc-native WORKDIR 里找不到 rauc,rm_work 豁免失效?"; exit 1; }
-          export PATH="$(dirname "$rauc_path"):$rsys/usr/bin:$PATH"
-          export LD_LIBRARY_PATH="$rsys/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-          WS=$GITHUB_WORKSPACE
-          mkdir -p "$WS/build/ota-bundle/in" "$WS/build/ota-bundle/out"
-          # 优先硬链避免复制数 GB rootfs.ext4
-          rootfs_real=$(readlink -f "$WS/$rootfs")
-          ln -f "$rootfs_real" "$WS/build/ota-bundle/in/rootfs.ext4" 2>/dev/null \
-            || cp -L "$WS/$rootfs" "$WS/build/ota-bundle/in/rootfs.ext4"
-          boot_real=$(readlink -f "$WS/$bootimg")
-          ln -f "$boot_real" "$WS/build/ota-bundle/in/boot.img" 2>/dev/null \
-            || cp -L "$WS/$bootimg" "$WS/build/ota-bundle/in/boot.img"
-          # 钩子和它 source 的脚本必须一起进 bundle。RAUC 从 bundle 挂载点
-          # 执行钩子,不会去新槽的根文件系统里找 persistent-common.sh。
-          cp "$WS/meta-lubancat/recipes-core/persistent/files/rauc-slot-hook" \
-            "$WS/build/ota-bundle/in/rauc-slot-hook"
-          cp "$WS/meta-lubancat/recipes-core/persistent/files/persistent-common.sh" \
-            "$WS/build/ota-bundle/in/persistent-common.sh"
-          chmod 0755 "$WS/build/ota-bundle/in/rauc-slot-hook"
-          {
-            echo "[update]"
-            echo "compatible=lubancat-rk3566-v2"
-            echo "version=$OTA_VERSION"
-            echo ""
-            echo "[hooks]"
-            echo "filename=rauc-slot-hook"
-            echo ""
-            echo "[bundle]"
-            # verity 是流式安装(install <https URL>)唯一支持的格式:
-            # plain 在 check_bundle 的流式分支直接被拒(bundle.c)
-            echo "format=verity"
-            echo ""
-            echo "[image.rootfs]"
-            echo "filename=rootfs.ext4"
-            echo "hooks=pre-install;post-install"
-            # RAUC 原生 4 KiB 块级差分:bundle 内附带 rootfs.ext4.block-hash-index,
-            # 板端有 NBD 时仅通过 HTTP Range 拉取变化块,老内核仍兼容整包本地安装。
-            echo "adaptive=block-hash-index"
-            echo ""
-            echo "[image.boot]"
-            echo "filename=boot.img"
-          } > "$WS/build/ota-bundle/in/manifest.raucm"
-
-          # 固定密钥对:--cert 是仓内公钥,--key 是上面核对过的临时私钥。
-          # 签完立刻删私钥。板上用同一份证书验签(system.conf [keyring])。
-          # -b 64k 将单 4 KiB 变更触发的 squashfs 块放大从 128k 减半到 64k。
-          rauc \
-            --cert "$cert" \
-            --key "$sign_key" \
-            bundle \
-            --mksquashfs-args="-b 64k" \
-            "$WS/build/ota-bundle/in" "$WS/build/ota-bundle/out/update.raucb"
-          rm -f "$sign_key"
-
-          # host 门①:用仓内证书验签,再断言 bundle 内容。info 默认 readable
-          # 输出,值带单引号(main.c info_formatter_readable 的
-          # Compatible:/Version: 格式),grep 按真实格式锚定。
-          info_err=$(mktemp)
-          if ! info=$(rauc info --keyring "$cert" \
-              "$WS/build/ota-bundle/out/update.raucb" 2>"$info_err"); then
-            echo "::error::bundle 无法用仓内 keyring.pem 验签"
-            cat "$info_err"
-            rm -f "$info_err"
-            exit 1
-          fi
-          rm -f "$info_err"
-          echo "$info" | grep -Eq "^Compatible:[[:space:]]*'lubancat-rk3566-v2'$" \
-            || { echo "::error::bundle compatible 断言失败"; echo "$info"; exit 1; }
-          echo "$info" | grep -Eq "^Version:[[:space:]]*'$OTA_VERSION'$" \
-            || { echo "::error::bundle version 断言失败(期望 $OTA_VERSION)"; echo "$info"; exit 1; }
-          echo "$info" | grep -Eq 'Hooks:[[:space:]]+pre-install post-install' \
-            || { echo "::error::bundle 缺少 pre-install/post-install 钩子,覆盖有配置的槽时会丢掉那份配置"; echo "$info"; exit 1; }
-          echo "$info" | grep -Eq 'boot\.img' \
-            || { echo "::error::bundle 缺少 [image.boot] boot.img"; echo "$info"; exit 1; }
-          echo "$info" | grep -Eq 'Adaptive:[[:space:]]+block-hash-index' \
-            || { echo "::error::bundle 缺少 adaptive=block-hash-index,差分升级未生效"; echo "$info"; exit 1; }
-
-          cd "$WS"
-          # host 门②:latest.json 的 sha256 与 bundle 实际哈希一致(序列化
-          # 往返自证,防 jq/写文件环节悄悄坏掉)
-          sha=$(sha256sum build/ota-bundle/out/update.raucb | cut -d' ' -f1)
-          jq -n --arg v "$OTA_VERSION" \
-                --arg u "$SSTATE_BASE_URL/ota/stable-v2/$OTA_VERSION/update.raucb" \
-                --arg s "$sha" \
-                '{version:$v,url:$u,sha256:$s}' > build/ota-bundle/out/latest.json
-          [ "$(jq -r .sha256 build/ota-bundle/out/latest.json)" = "$sha" ] \
-            || { echo "::error::latest.json 的 sha256 与 bundle 不一致"; exit 1; }
-
-          # 628MB 的 update.raucb 走默认 8MB 分片时,CompleteMultipartUpload
-          # 曾返回 InvalidPart(run 92 attempt 1)。加大分片、压低并发;
-          # 分片内的瞬时错误由 CLI 再试,整包失败后再试 2 次(共 3 次)。
           s3cfg=$(mktemp)
           {
             echo '[default]'
@@ -850,61 +736,272 @@ jobs:
             echo '    multipart_threshold = 64MB'
             echo '    max_concurrent_requests = 4'
           } > "$s3cfg"
-          upload_ok=0
-          attempt=1
-          while [ "$attempt" -le 3 ]; do
-            if AWS_CONFIG_FILE="$s3cfg" AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3 \
-                aws --cli-connect-timeout 60 --cli-read-timeout 300 s3 cp \
-                  build/ota-bundle/out/update.raucb \
-                  "s3://$bucket/ota/stable-v2/$OTA_VERSION/update.raucb" \
-                  --endpoint-url "$ep" --only-show-errors; then
-              upload_ok=1
-              break
-            fi
-            echo "::warning::update.raucb 上传失败(第 ${attempt}/3 次)"
-            if [ "$attempt" -lt 3 ]; then
-              sleep $((attempt * 10))
-            fi
-            attempt=$((attempt + 1))
-          done
-          rm -f "$s3cfg"
-          [ "$upload_ok" -eq 1 ] || { echo "::error::update.raucb 在 3 次尝试后仍未传到 R2"; exit 1; }
-          # 指针最后写:S3 单对象 PUT 原子,读侧要么旧指针要么新指针
-          aws s3 cp build/ota-bundle/out/latest.json \
-            "s3://$bucket/ota/stable-v2/latest.json" \
-            --endpoint-url "$ep" --only-show-errors --content-type application/json
 
-          # host 门③:匿名读回环 —— 板上 OTA 客户端拉 latest.json 走的就是
-          # 这条无凭据 GET,发布完当场验一遍
-          got=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/stable-v2/latest.json" | jq -r .version)
-          [ "$got" = "$OTA_VERSION" ] \
-            || { echo "::error::匿名读回环不符:latest.json version=$got,期望 $OTA_VERSION"; exit 1; }
-
-          # 保留最近 3 个版本目录(run_number 数值序,含本轮);更旧的整目录
-          # 清掉。latest.json 在 ota/stable-v2/ 顶层,不在任何版本目录里,不受影响。
-          # 不加 --delimiter:s3 ls 高层命令不认它(run 36292748235 实测
-          # ParamValidation,且错误被管道吞掉)——裸 ls 本来就吐 PRE 行。
-          # 刚传完本轮版本目录,枚举必非空;空 = 枚举坏了,红,不静默。
-          versions=$(aws s3 ls "s3://$bucket/ota/stable-v2/" --endpoint-url "$ep" \
-            | awk '$1 == "PRE" {print $2}' | sed 's:/$::' | grep -E '^[0-9]+-[0-9a-f]{8}$' | sort -t- -k1,1n)
-          total=$(printf '%s\n' "$versions" | grep -c . || true)
-          [ "${total:-0}" -ge 1 ] || { echo "::error::ota/stable-v2/ 版本目录枚举为空,retention 逻辑失效"; exit 1; }
-          if [ "$total" -gt 3 ]; then
-            printf '%s\n' "$versions" | head -n $((total - 3)) | while read -r old; do
-              echo "清理旧版本目录:$old"
-              aws s3 rm "s3://$bucket/ota/stable-v2/$old/" --recursive \
-                --endpoint-url "$ep" --only-show-errors
+          upload_r2() {
+            src=$1
+            dst=$2
+            ok=0
+            attempt=1
+            while [ "$attempt" -le 3 ]; do
+              if AWS_CONFIG_FILE="$s3cfg" AWS_RETRY_MODE=standard AWS_MAX_ATTEMPTS=3 \
+                  aws --cli-connect-timeout 60 --cli-read-timeout 300 s3 cp \
+                    "$src" "$dst" --endpoint-url "$ep" --only-show-errors; then
+                ok=1
+                break
+              fi
+              echo "::warning::$(basename "$src") 上传失败(第 ${attempt}/3 次)"
+              if [ "$attempt" -lt 3 ]; then
+                sleep $((attempt * 10))
+              fi
+              attempt=$((attempt + 1))
             done
-          fi
+            [ "$ok" -eq 1 ] || return 1
+          }
 
-          {
-            echo "## OTA stable-v2 渠道"
-            echo
-            echo "- 版本:\`$OTA_VERSION\`"
-            echo "- bundle:ota/stable-v2/$OTA_VERSION/update.raucb($(du -h build/ota-bundle/out/update.raucb | cut -f1))"
-            echo "- latest.json:version/url/sha256 三字段,匿名读回环 ✓"
-            echo "- 版本目录数:$total(保留最近 3 个)"
-          } >> $GITHUB_STEP_SUMMARY
+          load_rauc_native() {
+            export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+            . "$WS/layers/poky/oe-init-build-env" "$WS/build" >/dev/null
+            rwork=$(bitbake-getvar -r rauc-native --value WORKDIR)
+            rsys=$(bitbake-getvar -r rauc-native --value RECIPE_SYSROOT_NATIVE)
+            rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1) || true
+            if [ ! -x "${rauc_path:-}" ] || [ ! -x "$rsys/usr/bin/mksquashfs" ]; then
+              timeout 20m bitbake rauc-native squashfs-tools-native
+              rwork=$(bitbake-getvar -r rauc-native --value WORKDIR)
+              rsys=$(bitbake-getvar -r rauc-native --value RECIPE_SYSROOT_NATIVE)
+              rauc_path=$(find "$rwork" -type f -name rauc -path '*usr/bin/rauc' 2>/dev/null | head -1) || true
+            fi
+            [ -x "${rauc_path:-}" ] || { echo "::error::rauc-native WORKDIR 里找不到 rauc,rm_work 豁免失效?"; exit 1; }
+            export PATH="$(dirname "$rauc_path"):$rsys/usr/bin:$PATH"
+            export LD_LIBRARY_PATH="$rsys/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            cd "$WS"
+          }
+
+          build_and_verify_bundle() {
+            ver_val=$1
+            in_dir=$2
+            out_file=$3
+            rootfs_src=$4
+            boot_src=$5
+
+            mkdir -p "$in_dir" "$(dirname "$out_file")"
+            ln -f "$(readlink -f "$rootfs_src")" "$in_dir/rootfs.ext4" 2>/dev/null \
+              || cp -L "$rootfs_src" "$in_dir/rootfs.ext4"
+            ln -f "$(readlink -f "$boot_src")" "$in_dir/boot.img" 2>/dev/null \
+              || cp -L "$boot_src" "$in_dir/boot.img"
+            cp "$WS/meta-lubancat/recipes-core/persistent/files/rauc-slot-hook" \
+              "$in_dir/rauc-slot-hook"
+            cp "$WS/meta-lubancat/recipes-core/persistent/files/persistent-common.sh" \
+              "$in_dir/persistent-common.sh"
+            chmod 0755 "$in_dir/rauc-slot-hook"
+            {
+              echo "[update]"
+              echo "compatible=lubancat-rk3566-v2"
+              echo "version=$ver_val"
+              echo ""
+              echo "[hooks]"
+              echo "filename=rauc-slot-hook"
+              echo ""
+              echo "[bundle]"
+              echo "format=verity"
+              echo ""
+              echo "[image.rootfs]"
+              echo "filename=rootfs.ext4"
+              echo "hooks=pre-install;post-install"
+              echo "adaptive=block-hash-index"
+              echo ""
+              echo "[image.boot]"
+              echo "filename=boot.img"
+            } > "$in_dir/manifest.raucm"
+
+            rauc --cert "$cert" --key "$sign_key" bundle \
+              --mksquashfs-args="-b 64k" "$in_dir" "$out_file"
+
+            info_err=$(mktemp)
+            if ! info=$(rauc info --keyring "$cert" "$out_file" 2>"$info_err"); then
+              echo "::error::bundle 无法用仓内 keyring.pem 验签"
+              cat "$info_err"
+              rm -f "$info_err"
+              exit 1
+            fi
+            rm -f "$info_err"
+            echo "$info" | grep -Eq "^Compatible:[[:space:]]*'lubancat-rk3566-v2'$" \
+              || { echo "::error::bundle compatible 断言失败"; echo "$info"; exit 1; }
+            echo "$info" | grep -Eq "^Version:[[:space:]]*'$ver_val'$" \
+              || { echo "::error::bundle version 断言失败(期望 $ver_val)"; echo "$info"; exit 1; }
+            echo "$info" | grep -Eq 'Hooks:[[:space:]]+pre-install post-install' \
+              || { echo "::error::bundle 缺少 pre-install/post-install 钩子"; echo "$info"; exit 1; }
+            echo "$info" | grep -Eq 'boot\.img' \
+              || { echo "::error::bundle 缺少 [image.boot] boot.img"; echo "$info"; exit 1; }
+            echo "$info" | grep -Eq 'Adaptive:[[:space:]]+block-hash-index' \
+              || { echo "::error::bundle 缺少 adaptive=block-hash-index,差分升级未生效"; echo "$info"; exit 1; }
+          }
+
+          d="build/tmp/deploy/images/$MACHINE"
+
+          if [ "$publish_mode" = "stable" ]; then
+            rootfs=$(ls -1 "$d"/*.rootfs.ext4 2>/dev/null | head -1) || true
+            bootimg="$d/boot.img"
+            [ -n "${rootfs:-}" ] || { echo "::error::bitbake 成功却找不到 rootfs.ext4,bundle 无从打起"; exit 1; }
+            [ -f "$bootimg" ] || { echo "::error::bitbake 成功却找不到 boot.img,双 boot 槽 bundle 无从打起"; exit 1; }
+            "$WS/ci/check-rootfs-slot.sh" --image "$rootfs"
+            "$WS/ci/check-boot-slot.sh" --image "$bootimg"
+
+            load_rauc_native
+            build_and_verify_bundle "$OTA_VERSION" \
+              "$WS/build/ota-bundle/in" \
+              "$WS/build/ota-bundle/out/update.raucb" \
+              "$WS/$rootfs" "$WS/$bootimg"
+            rm -f "$sign_key"
+
+            sha=$(sha256sum build/ota-bundle/out/update.raucb | cut -d' ' -f1)
+            jq -n --arg v "$OTA_VERSION" \
+                  --arg u "$SSTATE_BASE_URL/ota/stable-v2/$OTA_VERSION/update.raucb" \
+                  --arg s "$sha" \
+                  '{version:$v,url:$u,sha256:$s}' > build/ota-bundle/out/latest.json
+            [ "$(jq -r .sha256 build/ota-bundle/out/latest.json)" = "$sha" ] \
+              || { echo "::error::latest.json 的 sha256 与 bundle 不一致"; exit 1; }
+
+            upload_r2 build/ota-bundle/out/update.raucb "s3://$bucket/ota/stable-v2/$OTA_VERSION/update.raucb" \
+              || { echo "::error::update.raucb 上传失败"; exit 1; }
+            rm -f "$s3cfg"
+            aws s3 cp build/ota-bundle/out/latest.json \
+              "s3://$bucket/ota/stable-v2/latest.json" \
+              --endpoint-url "$ep" --only-show-errors --content-type application/json
+
+            got=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/stable-v2/latest.json" | jq -r .version)
+            [ "$got" = "$OTA_VERSION" ] \
+              || { echo "::error::匿名读回环不符:latest.json version=$got,期望 $OTA_VERSION"; exit 1; }
+
+            versions=$(aws s3 ls "s3://$bucket/ota/stable-v2/" --endpoint-url "$ep" \
+              | awk '$1 == "PRE" {print $2}' | sed 's:/$::' | grep -E '^[0-9]+-[0-9a-f]{8}$' | sort -t- -k1,1n)
+            total=$(printf '%s\n' "$versions" | grep -c . || true)
+            [ "${total:-0}" -ge 1 ] || { echo "::error::ota/stable-v2/ 版本目录枚举为空,retention 逻辑失效"; exit 1; }
+            if [ "$total" -gt 3 ]; then
+              printf '%s\n' "$versions" | head -n $((total - 3)) | while read -r old; do
+                echo "清理旧版本目录:$old"
+                aws s3 rm "s3://$bucket/ota/stable-v2/$old/" --recursive \
+                  --endpoint-url "$ep" --only-show-errors
+              done
+            fi
+
+            {
+              echo "## OTA stable-v2 渠道"
+              echo
+              echo "- 版本:\`$OTA_VERSION\`"
+              echo "- bundle:ota/stable-v2/$OTA_VERSION/update.raucb($(du -h build/ota-bundle/out/update.raucb | cut -f1))"
+              echo "- latest.json:version/url/sha256 三字段,匿名读回环 ✓"
+              echo "- 版本目录数:$total(保留最近 3 个)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Meetup 双固件轨(绝不触碰 ota/stable-v2/)
+            assert_meetup_rootfs() {
+              img=$1
+              want_ver=$2
+              want_theme=$3
+              want_sub=$4
+              ui_json=$(debugfs -R "cat /etc/meetup-ui.json" "$img" 2>/dev/null || true)
+              echo "[$want_ver] /etc/meetup-ui.json = $ui_json"
+              printf '%s\n' "$ui_json" | grep -Fq "\"version\":\"$want_ver\"" \
+                || { echo "::error::$want_ver /etc/meetup-ui.json version 不符"; exit 1; }
+              printf '%s\n' "$ui_json" | grep -Fq "\"theme\":\"$want_theme\"" \
+                || { echo "::error::$want_ver /etc/meetup-ui.json theme 不符"; exit 1; }
+              printf '%s\n' "$ui_json" | grep -Fq "\"subtitle\":\"$want_sub\"" \
+                || { echo "::error::$want_ver /etc/meetup-ui.json subtitle 不符"; exit 1; }
+
+              for req_path in \
+                /usr/bin/meetup-display \
+                /usr/local/bin/meetup-ota \
+                /usr/libexec/meetup-demo/meetup-ota-worker \
+                /etc/systemd/system/podman-restart.service.d/99-meetup-disable.conf \
+                /etc/systemd/system/multi-user.target.wants/meetup-display.service
+              do
+                debugfs -R "stat $req_path" "$img" 2>/dev/null | grep -q '^Inode:' \
+                  || { echo "::error::$want_ver rootfs 缺少 $req_path"; exit 1; }
+              done
+
+              timer_stat=$(debugfs -R "stat /etc/systemd/system/lubancat-ota.timer" "$img" 2>/dev/null || true)
+              printf '%s\n' "$timer_stat" | grep -q 'Fast link dest: "/dev/null"' \
+                || { echo "::error::$want_ver lubancat-ota.timer 未 mask 到 /dev/null"; exit 1; }
+            }
+
+            rootfs_v10=$(ls -1 "$d"/*.rootfs.ext4 2>/dev/null | head -1) || true
+            bootimg_v10="$d/boot.img"
+            [ -n "${rootfs_v10:-}" ] && [ -f "$bootimg_v10" ] \
+              || { echo "::error::找不到 v1.0 rootfs.ext4 或 boot.img"; exit 1; }
+            "$WS/ci/check-rootfs-slot.sh" --image "$rootfs_v10"
+            "$WS/ci/check-boot-slot.sh" --image "$bootimg_v10"
+            assert_meetup_rootfs "$rootfs_v10" "v1.0" "standby" "RK3566 REMOTE READY"
+
+            mkdir -p "$WS/build/meetup-bundles/v1.0-stage"
+            ln -f "$(readlink -f "$rootfs_v10")" "$WS/build/meetup-bundles/v1.0-stage/rootfs.ext4"
+            ln -f "$(readlink -f "$bootimg_v10")" "$WS/build/meetup-bundles/v1.0-stage/boot.img"
+
+            # 二次 bitbake 仅覆写 MEETUP_UI_VERSION 为 v1.1，其余包命中本地与 sstate
+            echo 'MEETUP_UI_VERSION = "v1.1"' >> "$WS/build/conf/local.conf"
+            (
+              export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
+              . "$WS/layers/poky/oe-init-build-env" "$WS/build" >/dev/null
+              timeout 45m bitbake "$TARGET" rauc-native squashfs-tools-native
+            )
+
+            rootfs_v11=$(ls -1 "$d"/*.rootfs.ext4 2>/dev/null | head -1) || true
+            bootimg_v11="$d/boot.img"
+            [ -n "${rootfs_v11:-}" ] && [ -f "$bootimg_v11" ] \
+              || { echo "::error::找不到 v1.1 rootfs.ext4 或 boot.img"; exit 1; }
+            "$WS/ci/check-rootfs-slot.sh" --image "$rootfs_v11"
+            "$WS/ci/check-boot-slot.sh" --image "$bootimg_v11"
+            "$WS/ci/check-image-rauc-keyring.sh" "$rootfs_v11" "$cert"
+            OTA_VERSION="$OTA_VERSION" "$WS/ci/check-image-rootfs.sh" "$rootfs_v11"
+            assert_meetup_rootfs "$rootfs_v11" "v1.1" "verified" "OTA VERIFIED · HELLO SHENZHEN"
+
+            load_rauc_native
+            b10="$WS/build/meetup-bundles/out/rk3566-v1.0.raucb"
+            b11="$WS/build/meetup-bundles/out/rk3566-v1.1.raucb"
+            build_and_verify_bundle "$OTA_VERSION-v1.0" \
+              "$WS/build/meetup-bundles/v1.0-in" "$b10" \
+              "$WS/build/meetup-bundles/v1.0-stage/rootfs.ext4" \
+              "$WS/build/meetup-bundles/v1.0-stage/boot.img"
+            build_and_verify_bundle "$OTA_VERSION-v1.1" \
+              "$WS/build/meetup-bundles/v1.1-in" "$b11" \
+              "$WS/$rootfs_v11" "$WS/$bootimg_v11"
+            rm -f "$sign_key"
+
+            sha10=$(sha256sum "$b10" | cut -d' ' -f1)
+            sz10=$(stat -c %s "$b10")
+            sha11=$(sha256sum "$b11" | cut -d' ' -f1)
+            sz11=$(stat -c %s "$b11")
+
+            jq -n \
+              --arg ov "$OTA_VERSION" \
+              --arg u10 "$SSTATE_BASE_URL/ota/meetup/$OTA_VERSION/rk3566-v1.0.raucb" \
+              --arg s10 "$sha10" --argjson z10 "$sz10" \
+              --arg u11 "$SSTATE_BASE_URL/ota/meetup/$OTA_VERSION/rk3566-v1.1.raucb" \
+              --arg s11 "$sha11" --argjson z11 "$sz11" \
+              '{ota_version:$ov, v1_0:{version:"v1.0",url:$u10,sha256:$s10,size_bytes:$z10}, v1_1:{version:"v1.1",url:$u11,sha256:$s11,size_bytes:$z11}}' \
+              > "$WS/build/meetup-bundles/out/latest.json"
+
+            upload_r2 "$b10" "s3://$bucket/ota/meetup/$OTA_VERSION/rk3566-v1.0.raucb" \
+              || { echo "::error::rk3566-v1.0.raucb 上传失败"; exit 1; }
+            upload_r2 "$b11" "s3://$bucket/ota/meetup/$OTA_VERSION/rk3566-v1.1.raucb" \
+              || { echo "::error::rk3566-v1.1.raucb 上传失败"; exit 1; }
+            rm -f "$s3cfg"
+
+            aws s3 cp "$WS/build/meetup-bundles/out/latest.json" \
+              "s3://$bucket/ota/meetup/latest.json" \
+              --endpoint-url "$ep" --only-show-errors --content-type application/json
+
+            got_ov=$(curl -fsS --retry 4 --retry-delay 3 "$SSTATE_BASE_URL/ota/meetup/latest.json" | jq -r .ota_version)
+            [ "$got_ov" = "$OTA_VERSION" ] \
+              || { echo "::error::匿名读回环不符: ota_version=$got_ov"; exit 1; }
+
+            {
+              echo "## Meetup 双固件 RAUC Bundles (ota/meetup/)"
+              echo
+              echo "- OTA_VERSION: \`$OTA_VERSION\`"
+              echo "- v1.0: \`$SSTATE_BASE_URL/ota/meetup/$OTA_VERSION/rk3566-v1.0.raucb\` ($sz10 bytes, sha256 \`$sha10\`)"
+              echo "- v1.1: \`$SSTATE_BASE_URL/ota/meetup/$OTA_VERSION/rk3566-v1.1.raucb\` ($sz11 bytes, sha256 \`$sha11\`)"
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: 裁剪超限的 L1 sstate 缓存
         # 防止 Actions Cache 长期累加逼近 10 GiB 限额;R2 仍保留完整 L2 缓存。

@@ -1,0 +1,359 @@
+#!/bin/sh
+# meetup-ota-worker — detached RAUC OTA installer driving /run/meetup-ota-state.json
+set -eu
+
+MEETUP_STATE_FILE="${MEETUP_STATE_FILE:-/run/meetup-ota-state.json}"
+MEETUP_CMDLINE_PATH="${MEETUP_CMDLINE_PATH:-/proc/cmdline}"
+MEETUP_OTA_DIR="${MEETUP_OTA_DIR:-/var/lib/containers/ota}"
+MEETUP_KEYRING="${MEETUP_KEYRING:-/etc/rauc/keyring.pem}"
+MEETUP_LOG_FILE="${MEETUP_LOG_FILE:-/var/lib/containers/ota/meetup-install.log}"
+
+json_escape() {
+	printf '%s' "$1" | awk '{
+		gsub(/\\/, "\\\\");
+		gsub(/"/, "\\\"");
+		gsub(/\r/, "");
+		printf "%s", (NR > 1 ? " " : "") $0;
+	}'
+}
+
+write_state_json() {
+	st_state=$1
+	st_pct=$2
+	st_step=$3
+	st_target=$4
+	st_msg=$5
+	st_err1=${6:-}
+	st_err2=${7:-}
+	st_ts=$(date +%s)
+
+	esc_msg=$(json_escape "$st_msg")
+	esc_e1=$(json_escape "$st_err1")
+	esc_e2=$(json_escape "$st_err2")
+	tmp="${MEETUP_STATE_FILE}.tmp.$$"
+
+	mkdir -p "$(dirname "$MEETUP_STATE_FILE")"
+	cat > "$tmp" <<EOF
+{"state":"$st_state","percent":$st_pct,"step":$st_step,"target_slot":"$st_target","message":"$esc_msg","err1":"$esc_e1","err2":"$esc_e2","ts":$st_ts}
+EOF
+	mv -f "$tmp" "$MEETUP_STATE_FILE"
+}
+
+detect_current_slot() {
+	cmdline=$(cat "$MEETUP_CMDLINE_PATH" 2>/dev/null || true)
+	for tok in $cmdline; do
+		case "$tok" in
+			rauc.slot=A|rauc.slot=a) echo "A"; return 0 ;;
+			rauc.slot=B|rauc.slot=b) echo "B"; return 0 ;;
+		esac
+	done
+	rauc status --output-format=shell 2>/dev/null \
+		| sed -n "s/^RAUC_SYSTEM_BOOTED_BOOTNAME='\\([AB]\\)'$/\\1/p" \
+		| head -n 1
+}
+
+read_part_write_sectors() {
+	stat_path=$1
+	if [ -r "$stat_path" ]; then
+		awk '{print ($7 ~ /^[0-9]+$/) ? $7 : 0}' "$stat_path" 2>/dev/null || echo 0
+	else
+		echo 0
+	fi
+}
+
+parse_rootfs_bytes_from_rauc_info() {
+	awk -F= '
+		/^RAUC_IMAGE_CLASS_[0-9]+=/ {
+			idx = $1; sub(/^RAUC_IMAGE_CLASS_/, "", idx);
+			val = $2; gsub(/\047/, "", val);
+			cls[idx] = val;
+		}
+		/^RAUC_IMAGE_SIZE_[0-9]+=/ {
+			idx = $1; sub(/^RAUC_IMAGE_SIZE_/, "", idx);
+			val = $2; gsub(/\047/, "", val);
+			sz[idx] = val;
+		}
+		END {
+			for (i in cls) {
+				if (cls[i] == "rootfs" && sz[i] + 0 > 0) {
+					print sz[i];
+					exit 0;
+				}
+			}
+			print 2500000000;
+		}
+	'
+}
+
+parse_busctl_progress() {
+	# Input format: (isi) 43 "Copying image to rootfs.1" 3
+	sed -n 's/^(isi)[[:space:]]*\([0-9][0-9]*\)[[:space:]]*"\([^"]*\)".*/\1|\2/p' | head -n 1
+}
+
+parse_log_progress() {
+	awk '
+		/^[[:space:]]*[0-9]+%[[:space:]]+/ {
+			sub(/^[[:space:]]+/, "", $0)
+			pct = $1
+			sub(/%$/, "", pct)
+			msg = $0
+			sub(/^[0-9]+%[[:space:]]+/, "", msg)
+			last = pct "|" msg
+		}
+		END {
+			if (last != "") print last
+		}
+	'
+}
+
+# Maps raw RAUC progress + real target-partition sector write count into monotonic
+# (percent|step|message). Step mapping:
+#   1: 校验固件签名 (0..39%)
+#   2: 写入目标分区 (40..95%, rootfs copy 43..91% driven by real mmcblk0p{4,5} writes)
+#   3: 切换启动槽位 (96..99%)
+#   4: 准备重启上线 (99% here; 100% emitted on clean exit 0)
+compute_progress_from_rauc() {
+	rauc_pct=${1:-0}
+	rauc_msg=${2:-Installing}
+	written_bytes=${3:-0}
+	expected_bytes=${4:-2500000000}
+	prev_pct=${5:-0}
+	prev_step=${6:-1}
+
+	[ "$expected_bytes" -gt 0 ] 2>/dev/null || expected_bytes=2500000000
+	[ "$rauc_pct" -ge 0 ] 2>/dev/null || rauc_pct=0
+	[ "$rauc_pct" -le 100 ] 2>/dev/null || rauc_pct=100
+
+	step=1
+	pct=$rauc_pct
+	if [ "$pct" -lt 1 ]; then
+		pct=1
+	fi
+
+	case "$rauc_msg" in
+		*"Installing done"*|*"Marking"*|*"Updating slots done"*)
+			if [ "$rauc_pct" -ge 100 ]; then
+				step=4
+				pct=99
+			else
+				step=3
+				pct=$rauc_pct
+				[ "$pct" -ge 96 ] || pct=96
+				[ "$pct" -le 99 ] || pct=99
+			fi
+			;;
+		*"boot."*)
+			step=2
+			pct=$rauc_pct
+			[ "$pct" -ge 92 ] || pct=92
+			[ "$pct" -le 95 ] || pct=95
+			;;
+		*"Updating slots"*|*"Checking slot"*|*"Copying image"*|*"rootfs."*)
+			step=2
+			if [ "$rauc_pct" -ge 43 ] && [ "$rauc_pct" -le 91 ]; then
+				blk_pct=$((43 + (written_bytes * 48) / expected_bytes))
+				[ "$blk_pct" -le 91 ] || blk_pct=91
+				[ "$blk_pct" -ge 43 ] || blk_pct=43
+				if [ "$blk_pct" -gt "$rauc_pct" ]; then
+					pct=$blk_pct
+				else
+					pct=$rauc_pct
+				fi
+			elif [ "$rauc_pct" -gt 95 ]; then
+				pct=95
+			fi
+			;;
+		*)
+			if [ "$rauc_pct" -ge 96 ]; then
+				step=3
+				pct=98
+			elif [ "$rauc_pct" -ge 40 ]; then
+				step=2
+				pct=$rauc_pct
+			else
+				step=1
+				pct=$rauc_pct
+				[ "$pct" -ge 1 ] || pct=1
+			fi
+			;;
+	esac
+
+	if [ "$pct" -lt "$prev_pct" ]; then
+		pct=$prev_pct
+	fi
+	if [ "$step" -lt "$prev_step" ]; then
+		step=$prev_step
+	fi
+	printf '%s|%s|%s\n' "$pct" "$step" "$rauc_msg"
+}
+
+extract_last_two_errors() {
+	log_file=$1
+	if [ ! -s "$log_file" ]; then
+		printf 'OTA command failed without log output\nCheck system journal for details\n'
+		return 0
+	fi
+	lines=$(tr '\r' '\n' < "$log_file" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | tail -n 2 || true)
+	e1=$(printf '%s\n' "$lines" | sed -n '1p')
+	e2=$(printf '%s\n' "$lines" | sed -n '2p')
+	if [ -z "$e1" ]; then
+		e1="rauc install failed"
+	fi
+	printf '%s\n%s\n' "$e1" "$e2"
+}
+
+fail_and_recover() {
+	target_slot=$1
+	e1=$2
+	e2=$3
+	write_state_json "failed" 0 1 "$target_slot" "OTA FAILED" "$e1" "$e2"
+	sleep 5
+	write_state_json "idle" 0 1 "$target_slot" ""
+	exit 1
+}
+
+main() {
+	arg=${1:-}
+	[ -n "$arg" ] || exit 2
+
+	cur_slot=$(detect_current_slot || true)
+	if [ "$cur_slot" = "B" ]; then
+		target_slot="A"
+		part_dev="mmcblk0p4"
+	else
+		target_slot="B"
+		part_dev="mmcblk0p5"
+	fi
+	stat_path="/sys/block/mmcblk0/${part_dev}/stat"
+
+	mkdir -p "$MEETUP_OTA_DIR"
+	: > "$MEETUP_LOG_FILE"
+	write_state_json "upgrading" 1 1 "$target_slot" "Preparing OTA package..."
+
+	bundle=$arg
+	case "$arg" in
+		http://*|https://*)
+			dl_path="${MEETUP_OTA_DIR}/meetup-download.raucb"
+			dl_tmp="${dl_path}.tmp.$$"
+			write_state_json "upgrading" 3 1 "$target_slot" "Downloading OTA bundle..."
+			if ! curl -fSL --max-time 600 "$arg" -o "$dl_tmp" 2>>"$MEETUP_LOG_FILE"; then
+				rm -f "$dl_tmp"
+				errs=$(extract_last_two_errors "$MEETUP_LOG_FILE")
+				e1=$(printf '%s\n' "$errs" | sed -n '1p')
+				e2=$(printf '%s\n' "$errs" | sed -n '2p')
+				fail_and_recover "$target_slot" "$e1" "$e2"
+			fi
+			mv -f "$dl_tmp" "$dl_path"
+			bundle=$dl_path
+			;;
+	esac
+
+	if [ ! -f "$bundle" ]; then
+		echo "Bundle file not found: $bundle" >> "$MEETUP_LOG_FILE"
+		echo "Expected bundle at /var/lib/containers/ota/" >> "$MEETUP_LOG_FILE"
+		errs=$(extract_last_two_errors "$MEETUP_LOG_FILE")
+		e1=$(printf '%s\n' "$errs" | sed -n '1p')
+		e2=$(printf '%s\n' "$errs" | sed -n '2p')
+		fail_and_recover "$target_slot" "$e1" "$e2"
+	fi
+
+	write_state_json "upgrading" 8 1 "$target_slot" "Verifying bundle metadata..."
+	info_out=$(mktemp)
+	if ! rauc --keyring="$MEETUP_KEYRING" info --output-format=shell "$bundle" >"$info_out" 2>>"$MEETUP_LOG_FILE"; then
+		rm -f "$info_out"
+		errs=$(extract_last_two_errors "$MEETUP_LOG_FILE")
+		e1=$(printf '%s\n' "$errs" | sed -n '1p')
+		e2=$(printf '%s\n' "$errs" | sed -n '2p')
+		fail_and_recover "$target_slot" "$e1" "$e2"
+	fi
+	expected_bytes=$(parse_rootfs_bytes_from_rauc_info < "$info_out")
+	rm -f "$info_out"
+
+	base_sectors=$(read_part_write_sectors "$stat_path")
+	rauc install "$bundle" >"$MEETUP_LOG_FILE" 2>&1 &
+	rauc_pid=$!
+
+	cur_pct=10
+	cur_step=1
+	cur_msg="Installing bundle..."
+	saw_active=0
+	last_emit=""
+	tick=0
+
+	write_state_json "upgrading" "$cur_pct" "$cur_step" "$target_slot" "$cur_msg"
+
+	while kill -0 "$rauc_pid" 2>/dev/null; do
+		raw_prog=""
+		if command -v busctl >/dev/null 2>&1; then
+			b_out=$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Progress 2>/dev/null || true)
+			b_parsed=$(printf '%s\n' "$b_out" | parse_busctl_progress)
+			if [ -n "$b_parsed" ]; then
+				b_pct=${b_parsed%%|*}
+				b_msg=${b_parsed#*|}
+				# Ignore stale terminal Progress cached from a previous RAUC run
+				if [ "$saw_active" -eq 1 ] || { [ "$b_pct" -lt 100 ] && [ "$b_msg" != "Installing failed." ] && [ "$b_msg" != "Installing done." ]; }; then
+					saw_active=1
+					raw_prog=$b_parsed
+				fi
+			fi
+		fi
+
+		if [ -z "$raw_prog" ] && [ -s "$MEETUP_LOG_FILE" ]; then
+			l_parsed=$(parse_log_progress < "$MEETUP_LOG_FILE" || true)
+			if [ -n "$l_parsed" ]; then
+				saw_active=1
+				raw_prog=$l_parsed
+			fi
+		fi
+
+		if [ -n "$raw_prog" ]; then
+			r_pct=${raw_prog%%|*}
+			r_msg=${raw_prog#*|}
+			cur_sectors=$(read_part_write_sectors "$stat_path")
+			delta_sectors=$((cur_sectors - base_sectors))
+			[ "$delta_sectors" -ge 0 ] || delta_sectors=0
+			written_bytes=$((delta_sectors * 512))
+
+			mapped=$(compute_progress_from_rauc "$r_pct" "$r_msg" "$written_bytes" "$expected_bytes" "$cur_pct" "$cur_step")
+			cur_pct=${mapped%%|*}
+			rest=${mapped#*|}
+			cur_step=${rest%%|*}
+			cur_msg=${rest#*|}
+		fi
+
+		emit_key="${cur_pct}|${cur_step}|${cur_msg}"
+		tick=$((tick + 1))
+		if [ "$emit_key" != "$last_emit" ] || [ $((tick % 6)) -eq 0 ]; then
+			write_state_json "upgrading" "$cur_pct" "$cur_step" "$target_slot" "$cur_msg"
+			last_emit=$emit_key
+		fi
+		sleep 0.3
+	done
+
+	set +e
+	wait "$rauc_pid"
+	rc=$?
+	set -e
+
+	if [ "$rc" -ne 0 ]; then
+		errs=$(extract_last_two_errors "$MEETUP_LOG_FILE")
+		e1=$(printf '%s\n' "$errs" | sed -n '1p')
+		e2=$(printf '%s\n' "$errs" | sed -n '2p')
+		fail_and_recover "$target_slot" "$e1" "$e2"
+	fi
+
+	# Commit U-Boot A/B rollback safety counters only after RAUC succeeds
+	if ! fw_setenv bootcount 0 || ! fw_setenv upgrade_available 1; then
+		fail_and_recover "$target_slot" "fw_setenv failed after rauc install" "Boot env left untouched"
+	fi
+
+	write_state_json "upgrading" 100 4 "$target_slot" "准备重启上线"
+	sync
+	sleep 2
+	systemctl stop vps1-reverse-ssh.service >/dev/null 2>&1 || true
+	systemctl reboot
+}
+
+if [ "${MEETUP_OTA_LIB_ONLY:-0}" != "1" ]; then
+	main "$@"
+fi
